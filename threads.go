@@ -97,25 +97,32 @@ func (g *slackGateway) refreshRoot(ctx context.Context, threadID string) error {
 	return nil
 }
 
-// lockConversation serializes posting and attachment through the selected
-// conversation. Wait for c.mu without g.mu so the active operation can save
-// its result; then recheck routing in case attachment changed it while we waited.
-func (g *slackGateway) lockConversation(threadID, rootID string) (func(), error) {
+// lookupConversation returns a stable pointer, not a routing guarantee. Release
+// g.mu before the caller waits for c.mu: an active post may need g.mu to finish.
+func (g *slackGateway) lookupConversation(threadID string) (string, *conversation) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	resolvedThread := g.resolveThreadLocked(threadID)
+	c := g.conversations[resolvedThread]
+	if c == nil {
+		c = &conversation{}
+		g.conversations[resolvedThread] = c
+	}
+	return resolvedThread, c
+}
+
+// withConversation holds the selected conversation lock for the complete
+// operation and releases it on return or panic. The operation runs without
+// g.mu held, so it can read and persist gateway state while posting.
+func (g *slackGateway) withConversation(threadID, rootID string, operation func() error) error {
 	if threadID == "" {
 		if rootID != "" {
-			return nil, fmt.Errorf("root_message_id requires a Squadron thread ID")
+			return fmt.Errorf("root_message_id requires a Squadron thread ID")
 		}
-		return func() {}, nil
+		return operation()
 	}
 	for {
-		g.mu.Lock()
-		resolvedThread := g.resolveThreadLocked(threadID)
-		c := g.conversations[resolvedThread]
-		if c == nil {
-			c = &conversation{}
-			g.conversations[resolvedThread] = c
-		}
-		g.mu.Unlock()
+		resolvedThread, c := g.lookupConversation(threadID)
 
 		c.mu.Lock()
 		g.mu.Lock()
@@ -130,7 +137,7 @@ func (g *slackGateway) lockConversation(threadID, rootID string) (func(), error)
 			if err := g.associateRootLocked(threadID, rootID); err != nil {
 				g.mu.Unlock()
 				c.mu.Unlock()
-				return nil, err
+				return err
 			}
 		}
 		// This call may have attached A to B above. We still hold A's lock,
@@ -143,7 +150,8 @@ func (g *slackGateway) lockConversation(threadID, rootID string) (func(), error)
 			c.mu.Unlock()
 			continue
 		}
-		return c.mu.Unlock, nil
+		defer c.mu.Unlock()
+		return operation()
 	}
 }
 

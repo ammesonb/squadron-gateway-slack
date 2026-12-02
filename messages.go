@@ -31,113 +31,107 @@ func (g *slackGateway) questionChannel(toolCallID string) string {
 // postQuestion posts a fresh request to Slack. Idempotent on
 // tool_call_id so catch-up replays don't double-post.
 func (g *slackGateway) postQuestion(ctx context.Context, rec gatewaysdk.HumanInputRecord) error {
-	unlock, err := g.lockConversation(rec.ThreadID, "")
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	g.mu.Lock()
-	if _, exists := g.messages[rec.ToolCallID]; exists {
+	return g.withConversation(rec.ThreadID, "", func() error {
+		g.mu.Lock()
+		if _, exists := g.messages[rec.ToolCallID]; exists {
+			g.mu.Unlock()
+			return nil
+		}
+		client := g.client
+		channel := g.channelID
 		g.mu.Unlock()
-		return nil
-	}
-	client := g.client
-	channel := g.channelID
-	g.mu.Unlock()
-	if client == nil {
-		return fmt.Errorf("slack client not initialized")
-	}
+		if client == nil {
+			return fmt.Errorf("slack client not initialized")
+		}
 
-	g.rememberMission(rec.ThreadID, rec.MissionID, rec.MissionName, rec.RunURL)
-	if err := g.refreshRoot(ctx, rec.ThreadID); err != nil {
-		return err
-	}
-	thread := g.threadForMissionThread(rec.ThreadID)
-	if thread == "" && rec.ThreadID != "" {
-		var err error
-		if thread, err = g.startThread(ctx, rec.ThreadID, fallbackThreadTitle(rec)); err != nil {
+		g.rememberMission(rec.ThreadID, rec.MissionID, rec.MissionName, rec.RunURL)
+		if err := g.refreshRoot(ctx, rec.ThreadID); err != nil {
 			return err
 		}
-	}
+		thread := g.threadForMissionThread(rec.ThreadID)
+		if thread == "" && rec.ThreadID != "" {
+			var err error
+			if thread, err = g.startThread(ctx, rec.ThreadID, fallbackThreadTitle(rec)); err != nil {
+				return err
+			}
+		}
 
-	var threadTS string
-	if thread != "" {
-		channel, threadTS = splitSlackThreadRef(thread)
-	}
+		var threadTS string
+		if thread != "" {
+			channel, threadTS = splitSlackThreadRef(thread)
+		}
 
-	blocks := buildBlocks(rec, thread == "")
-	opts := []slack.MsgOption{
-		slack.MsgOptionText(buildFallbackText(rec), false),
-		slack.MsgOptionBlocks(blocks...),
-	}
-	if threadTS != "" {
-		opts = append(opts, slack.MsgOptionTS(threadTS))
-	}
-	_, ts, err := client.PostMessageContext(ctx, channel, opts...)
-	if err != nil {
-		return fmt.Errorf("post message: %w", err)
-	}
+		blocks := buildBlocks(rec, thread == "")
+		opts := []slack.MsgOption{
+			slack.MsgOptionText(buildFallbackText(rec), false),
+			slack.MsgOptionBlocks(blocks...),
+		}
+		if threadTS != "" {
+			opts = append(opts, slack.MsgOptionTS(threadTS))
+		}
+		_, ts, err := client.PostMessageContext(ctx, channel, opts...)
+		if err != nil {
+			return fmt.Errorf("post message: %w", err)
+		}
 
-	g.mu.Lock()
-	g.messages[rec.ToolCallID] = postedMessage{channel: channel, ts: ts}
-	g.mu.Unlock()
+		g.mu.Lock()
+		g.messages[rec.ToolCallID] = postedMessage{channel: channel, ts: ts}
+		g.mu.Unlock()
 
-	g.advanceCheckpoint(rec.RequestedAt)
-	return nil
+		g.advanceCheckpoint(rec.RequestedAt)
+		return nil
+	})
 }
 
 // postNotification replies in the mission thread's Slack conversation.
 // The first notification creates its root in the override or default channel.
 func (g *slackGateway) postNotification(ctx context.Context, rec gatewaysdk.NotificationRecord) error {
-	unlock, err := g.lockConversation(rec.ThreadID, "")
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	g.mu.Lock()
-	client := g.client
-	channel := g.channelID
-	g.mu.Unlock()
-	if client == nil {
-		return fmt.Errorf("slack client not initialized")
-	}
-	body := buildNotificationBody(rec)
-	g.rememberMission(rec.ThreadID, rec.MissionID, rec.MissionName, rec.RunURL)
-	if err := g.refreshRoot(ctx, rec.ThreadID); err != nil {
-		return err
-	}
-	thread := g.threadForMissionThread(rec.ThreadID)
-	var threadTS string
-	if thread != "" {
-		channel, threadTS = splitSlackThreadRef(thread)
-	} else if rec.Channel != "" {
-		channel = g.resolveNotifyChannel(ctx, client, rec.Channel, channel)
-	}
+	return g.withConversation(rec.ThreadID, "", func() error {
+		g.mu.Lock()
+		client := g.client
+		channel := g.channelID
+		g.mu.Unlock()
+		if client == nil {
+			return fmt.Errorf("slack client not initialized")
+		}
+		body := buildNotificationBody(rec)
+		g.rememberMission(rec.ThreadID, rec.MissionID, rec.MissionName, rec.RunURL)
+		if err := g.refreshRoot(ctx, rec.ThreadID); err != nil {
+			return err
+		}
+		thread := g.threadForMissionThread(rec.ThreadID)
+		var threadTS string
+		if thread != "" {
+			channel, threadTS = splitSlackThreadRef(thread)
+		} else if rec.Channel != "" {
+			channel = g.resolveNotifyChannel(ctx, client, rec.Channel, channel)
+		}
 
-	blocks := []slack.Block{
-		slack.NewSectionBlock(
-			slack.NewTextBlockObject(slack.MarkdownType, body, false, false),
-			nil, nil,
-		),
-	}
-	rawBlocks, _ := json.Marshal(blocks)
-	lines := ""
-	if thread == "" {
-		lines = g.threadLines(rec.ThreadID)
-	}
-	opts := messageOptions(body, rawBlocks, lines)
-	if threadTS != "" {
-		opts = append(opts, slack.MsgOptionTS(threadTS))
-	}
-	posted, ts, err := client.PostMessageContext(ctx, channel, opts...)
-	if err != nil {
-		return fmt.Errorf("post notification: %w", err)
-	}
-	if thread == "" {
-		g.rememberThread(rec.ThreadID, slackThreadRef(posted, ts))
-		g.rememberRootContent(slackThreadRef(posted, ts), body, rawBlocks)
-	}
-	return nil
+		blocks := []slack.Block{
+			slack.NewSectionBlock(
+				slack.NewTextBlockObject(slack.MarkdownType, body, false, false),
+				nil, nil,
+			),
+		}
+		rawBlocks, _ := json.Marshal(blocks)
+		lines := ""
+		if thread == "" {
+			lines = g.threadLines(rec.ThreadID)
+		}
+		opts := messageOptions(body, rawBlocks, lines)
+		if threadTS != "" {
+			opts = append(opts, slack.MsgOptionTS(threadTS))
+		}
+		posted, ts, err := client.PostMessageContext(ctx, channel, opts...)
+		if err != nil {
+			return fmt.Errorf("post notification: %w", err)
+		}
+		if thread == "" {
+			g.rememberThread(rec.ThreadID, slackThreadRef(posted, ts))
+			g.rememberRootContent(slackThreadRef(posted, ts), body, rawBlocks)
+		}
+		return nil
+	})
 }
 
 // slackPostDescription + slackPostSchema are advertised to squadron via
@@ -190,11 +184,18 @@ func (g *slackGateway) postMessage(ctx context.Context, req gatewaysdk.PostMessa
 	if err := json.Unmarshal([]byte(req.Payload), &p); err != nil {
 		return "", fmt.Errorf("parse message payload: %w", err)
 	}
-	unlock, err := g.lockConversation(req.ThreadID, p.RootMessageID)
-	if err != nil {
-		return "", err
-	}
-	defer unlock()
+	var messageID string
+	err := g.withConversation(req.ThreadID, p.RootMessageID, func() error {
+		var err error
+		messageID, err = g.postMessageInConversation(ctx, req, p)
+		return err
+	})
+	return messageID, err
+}
+
+// postMessageInConversation completes Slack I/O and records its result within
+// withConversation, keeping root selection stable until all work is finished.
+func (g *slackGateway) postMessageInConversation(ctx context.Context, req gatewaysdk.PostMessageRequest, p slackPostPayload) (string, error) {
 	g.mu.Lock()
 	client := g.client
 	channel := g.channelID
@@ -257,56 +258,53 @@ func (g *slackGateway) postMessage(ctx context.Context, req gatewaysdk.PostMessa
 // editMessage replaces content at the supplied message ID.
 // Channel and root overrides are rejected because an edit preserves the destination.
 func (g *slackGateway) editMessage(ctx context.Context, req gatewaysdk.EditMessageRequest) error {
-	unlock, err := g.lockConversation(req.ThreadID, "")
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	var p slackPostPayload
-	if err := json.Unmarshal([]byte(req.Payload), &p); err != nil {
-		return fmt.Errorf("parse message payload: %w", err)
-	}
-	if p.Channel != "" || p.Root || p.RootMessageID != "" {
-		return fmt.Errorf("an edit changes only text, blocks and attachments; channel, root and root_message_id apply to posts")
-	}
-	channel, ts := splitSlackThreadRef(req.MessageID)
-	if channel == "" || ts == "" {
-		return fmt.Errorf("message id %q isn't one a post returned (<channel>/<ts>)", req.MessageID)
-	}
-	g.mu.Lock()
-	client := g.client
-	question := g.isQuestionLocked(channel, ts)
-	g.mu.Unlock()
-	if client == nil {
-		return fmt.Errorf("slack client not initialized")
-	}
-	// The gateway rewrites a question itself once it's answered, so an edit
-	// from the run would be lost or would hide the answer controls.
-	if question {
-		return fmt.Errorf("message %s is a question; it changes when it's answered", req.MessageID)
-	}
-	g.rememberMission(req.ThreadID, req.MissionID, "", req.RunURL)
-	if req.MessageID != g.threadForMissionThread(req.ThreadID) {
-		if err := g.refreshRoot(ctx, req.ThreadID); err != nil {
-			return err
+	return g.withConversation(req.ThreadID, "", func() error {
+		var p slackPostPayload
+		if err := json.Unmarshal([]byte(req.Payload), &p); err != nil {
+			return fmt.Errorf("parse message payload: %w", err)
 		}
-	}
-	// A request's top-level message keeps the gateway's lines through an
-	// edit, as it does through a root post.
-	opts := messageOptions(p.Text, p.Blocks, g.requestLines(req.MessageID))
-	if _, _, _, err := client.UpdateMessageContext(ctx, channel, ts, opts...); err != nil {
-		return fmt.Errorf("edit message: %w", err)
-	}
-	g.rememberRootContent(req.MessageID, p.Text, p.Blocks)
-	// Upload attached files into the mission thread's Slack conversation.
-	fileChannel, fileThread := channel, ts
-	if thread := g.threadForMissionThread(req.ThreadID); thread != "" {
-		fileChannel, fileThread = splitSlackThreadRef(thread)
-	}
-	for _, a := range req.Attachments {
-		g.uploadAttachment(ctx, client, fileChannel, fileThread, a)
-	}
-	return nil
+		if p.Channel != "" || p.Root || p.RootMessageID != "" {
+			return fmt.Errorf("an edit changes only text, blocks and attachments; channel, root and root_message_id apply to posts")
+		}
+		channel, ts := splitSlackThreadRef(req.MessageID)
+		if channel == "" || ts == "" {
+			return fmt.Errorf("message id %q isn't one a post returned (<channel>/<ts>)", req.MessageID)
+		}
+		g.mu.Lock()
+		client := g.client
+		question := g.isQuestionLocked(channel, ts)
+		g.mu.Unlock()
+		if client == nil {
+			return fmt.Errorf("slack client not initialized")
+		}
+		// The gateway rewrites a question itself once it's answered, so an edit
+		// from the run would be lost or would hide the answer controls.
+		if question {
+			return fmt.Errorf("message %s is a question; it changes when it's answered", req.MessageID)
+		}
+		g.rememberMission(req.ThreadID, req.MissionID, "", req.RunURL)
+		if req.MessageID != g.threadForMissionThread(req.ThreadID) {
+			if err := g.refreshRoot(ctx, req.ThreadID); err != nil {
+				return err
+			}
+		}
+		// A request's top-level message keeps the gateway's lines through an
+		// edit, as it does through a root post.
+		opts := messageOptions(p.Text, p.Blocks, g.requestLines(req.MessageID))
+		if _, _, _, err := client.UpdateMessageContext(ctx, channel, ts, opts...); err != nil {
+			return fmt.Errorf("edit message: %w", err)
+		}
+		g.rememberRootContent(req.MessageID, p.Text, p.Blocks)
+		// Upload attached files into the mission thread's Slack conversation.
+		fileChannel, fileThread := channel, ts
+		if thread := g.threadForMissionThread(req.ThreadID); thread != "" {
+			fileChannel, fileThread = splitSlackThreadRef(thread)
+		}
+		for _, a := range req.Attachments {
+			g.uploadAttachment(ctx, client, fileChannel, fileThread, a)
+		}
+		return nil
+	})
 }
 
 func (g *slackGateway) isQuestionLocked(channel, ts string) bool {
