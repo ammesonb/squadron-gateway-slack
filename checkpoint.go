@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -45,6 +44,9 @@ func (g *slackGateway) loadCheckpoint() {
 	for id, c := range cp.Conversations {
 		if c != nil {
 			g.conversations[id] = c
+			if c.Root != "" {
+				g.conversationRoots[c.Root] = id
+			}
 		}
 	}
 }
@@ -79,20 +81,5 @@ func (g *slackGateway) writeCheckpointLocked() error {
 	if err := os.MkdirAll(filepath.Dir(g.checkpointPath), 0755); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(g.checkpointPath), ".slack-checkpoint-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(file.Name(), g.checkpointPath); err != nil {
-		return fmt.Errorf("save checkpoint: %w", err)
-	}
-	return nil
+	return os.WriteFile(g.checkpointPath, data, 0644)
 }

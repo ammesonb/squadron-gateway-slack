@@ -154,7 +154,7 @@ const slackPostDescription = "Post a Slack message. " +
 const slackPostSchema = `{
   "type": "object",
   "properties": {
-    "root_message_id": {"type": "string", "minLength": 1, "description": "Optional saved root ID (<channel>/<ts>) known to this gateway. Associates the current Squadron thread with that conversation, then posts there. Later posts and human asks reuse the association."},
+    "root_message_id": {"type": "string", "pattern": "^[A-Z0-9]+/[0-9]+[.][0-9]+$", "description": "Optional saved root ID (<channel>/<ts>) known to this gateway. Associates the current Squadron thread with that conversation, then posts there. Later posts and human asks reuse the association."},
     "text": {"type": "string", "description": "Message body (Slack mrkdwn supported). When blocks are set, this is the notification/preview fallback."},
     "channel": {"type": "string", "description": "Optional channel name or id to open the request's thread in. Used only when the mission thread has no Slack conversation yet; otherwise the post goes in the existing thread."},
     "root": {"type": "boolean", "description": "Replace the request's top-level message with this post, or post it when the request has none, instead of replying in its thread."},

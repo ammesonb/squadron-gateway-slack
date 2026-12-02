@@ -27,7 +27,8 @@ conversation, so the ID carries the channel too.
 
 ## Post into a saved case conversation
 
-Include the saved root message ID in the first post from a resumed case:
+When resuming a case in a new Squadron mission thread, include the saved root message
+ID in its first post:
 
 ```json
 {"root_message_id": "C012345/1793100000.000001", "text": "Ready for review."}
@@ -36,6 +37,9 @@ Include the saved root message ID in the first post from a resumed case:
 The gateway associates the current Squadron thread with the saved conversation, then
 posts the reply and returns its message ID. Subsequent posts, human asks, notifications,
 and forwarded missions reuse the saved association, including after a gateway restart.
+Forwarded missions already carry that same Squadron thread ID and need no new association.
+`root_message_id` is optional because only `text` is listed in the schema's `required` array.
+When supplied, its pattern checks the channel/timestamp shape rather than a fixed ID length.
 Each call still posts a message; repeating the ID preserves the association but does not
 deduplicate replies. Omit the field to retain the existing routing behavior.
 

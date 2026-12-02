@@ -160,15 +160,17 @@ input its `value`.
 
 ### Resume a saved case conversation
 
-Include the saved Slack root ID when posting the next case update through
-`builtins.gateway.post`:
+When a case resumes as a new Squadron mission thread, include the saved Slack root ID
+in that thread's first case update through `builtins.gateway.post`:
 
 ```json
 {"root_message_id": "C012345/1793100000.000001", "text": "Ready for review."}
 ```
 
-This posts in the existing conversation and saves the association for later messages,
-human asks, and forwarded missions, including after a gateway restart. The root must be
+This associates the new mission thread with the existing Slack conversation and posts
+the update there. Later messages, human asks, and forwarded missions reuse it, including
+after a gateway restart. Forwarded missions already share their originating Squadron
+thread ID; they do not need to supply the root ID again. The root must be
 recorded in the gateway checkpoint. Existing starter messages remain untouched.
 See [saved-conversation posting](docs/technical-reference.md#post-into-a-saved-case-conversation).
 

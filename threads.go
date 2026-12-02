@@ -95,9 +95,9 @@ func (g *slackGateway) refreshRoot(ctx context.Context, threadID string) error {
 	return nil
 }
 
-// lockConversation acquires exclusive access for a nonempty mission thread ID.
-// Callers hold it through root lookup, creation and recording. The map lock is
-// released before waiting so other mission threads can proceed.
+// lockConversation serializes operations on the selected conversation. An
+// association can change while a caller waits, so lock the current destination
+// and retry if that destination changed before the lock was acquired.
 func (g *slackGateway) lockConversation(missionThreadID string) func() {
 	if missionThreadID == "" {
 		return func() {}
@@ -110,14 +110,20 @@ func (g *slackGateway) lockConversation(missionThreadID string) func() {
 			c = &conversation{}
 			g.conversations[key] = c
 		}
+		// Release the map lock before waiting: the operation holding c.mu
+		// needs g.mu to save its result. Holding both here would deadlock.
 		g.mu.Unlock()
 		c.mu.Lock()
+		// Reacquire the map lock only to check the association. For example,
+		// associateRoot may have redirected this thread while we waited on
+		// its old conversation. Do not post under that stale destination.
 		g.mu.Lock()
 		unchanged := key == g.conversationKeyLocked(missionThreadID)
 		g.mu.Unlock()
 		if unchanged {
 			return c.mu.Unlock
 		}
+		// Only a changed destination retries; stable associations return above.
 		c.mu.Unlock()
 	}
 }
@@ -161,8 +167,17 @@ func (g *slackGateway) rememberThread(missionThreadID, root string) {
 		c = &conversation{}
 		g.conversations[g.conversationKeyLocked(missionThreadID)] = c
 	}
-	c.Root = root
+	g.setConversationRootLocked(missionThreadID, c, root)
 	g.writeCheckpointLocked()
+}
+
+// setConversationRootLocked keeps the root index aligned with its owning record.
+func (g *slackGateway) setConversationRootLocked(threadID string, c *conversation, root string) {
+	delete(g.conversationRoots, c.Root)
+	c.Root = root
+	if root != "" {
+		g.conversationRoots[root] = g.conversationKeyLocked(threadID)
+	}
 }
 
 // slackThreadRef includes the channel because Slack timestamps are only
@@ -182,7 +197,8 @@ func (g *slackGateway) rememberRequest(missionThreadID, root, userID string) {
 		c = &conversation{}
 		g.conversations[g.conversationKeyLocked(missionThreadID)] = c
 	}
-	c.Root, c.Requester = root, userID
+	g.setConversationRootLocked(missionThreadID, c, root)
+	c.Requester = userID
 	g.writeCheckpointLocked()
 }
 

@@ -16,7 +16,8 @@ func (g *slackGateway) conversationKeyLocked(threadID string) string {
 
 // associateRoot preserves the selected conversation's content and attribution.
 // Only the requesting Squadron thread gains an association; normal posting adds
-// its run to the destination's existing mission list.
+// its run to the destination's existing mission list. It acquires its own locks;
+// callers must not hold g.mu or a conversation lock.
 func (g *slackGateway) associateRoot(threadID, root string) error {
 	if threadID == "" {
 		return fmt.Errorf("root_message_id requires a Squadron thread ID")
@@ -36,13 +37,7 @@ func (g *slackGateway) associateRoot(threadID, root string) error {
 	if g.conversationAliases[threadID] != "" {
 		return fmt.Errorf("Squadron thread is already associated with root %q", current.Root)
 	}
-	targetKey := ""
-	for key, c := range g.conversations {
-		if c.Root == root {
-			targetKey = key
-			break
-		}
-	}
+	targetKey := g.conversationRoots[root]
 	if targetKey == "" {
 		return fmt.Errorf("unknown root_message_id %q; restore the gateway checkpoint before posting", root)
 	}

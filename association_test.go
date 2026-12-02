@@ -209,3 +209,64 @@ func TestEditingOldRootDoesNotImplicitlyAssociate(t *testing.T) {
 		t.Fatal("edit changed routing")
 	}
 }
+
+func TestRootLookupRestoredForAnotherNewThread(t *testing.T) {
+	g, _ := editTestGateway(t)
+	g.checkpointPath = filepath.Join(t.TempDir(), "checkpoint.json")
+	g.rememberRequest("owner", "CROOT/123.456", "UOWNER")
+	restarted := newSlackGateway()
+	restarted.checkpointPath = g.checkpointPath
+	restarted.client, restarted.channelID = g.client, g.channelID
+	restarted.loadCheckpoint()
+	if _, err := restarted.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: "new-after-restart", Payload: replyToRoot("CROOT/123.456")}); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.threadForMissionThread("new-after-restart") != "CROOT/123.456" {
+		t.Fatal("restored root lookup did not associate new thread")
+	}
+}
+
+func TestReplacedRootDoesNotLeaveStaleLookup(t *testing.T) {
+	g, _ := editTestGateway(t)
+	g.rememberThread("owner", "COLD/111.111")
+	g.rememberRequest("owner", "CNEW/222.222", "UOWNER")
+	if err := g.associateRoot("new-thread", "COLD/111.111"); err == nil {
+		t.Fatal("stale root still resolves")
+	}
+	if err := g.associateRoot("new-thread", "CNEW/222.222"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAssociationWhileSameThreadPosts(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.rememberThread("owner", "CROOT/123.456")
+	g.rememberThread("resumed", "CSTART/456.789")
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			payload := `{"text":"In flight"}`
+			if i%2 == 0 {
+				payload = replyToRoot("CROOT/123.456")
+			}
+			if _, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: "resumed", MissionID: fmt.Sprintf("run-%d", i), Payload: payload}); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	before := len(calls())
+	if err := g.postQuestion(context.Background(), gatewaysdk.HumanInputRecord{ThreadID: "resumed", ToolCallID: "after", Question: "Continue?"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range calls()[before:] {
+		if c.method == "chat.postMessage" && (c.channel != "CROOT" || c.threadTS != "123.456") {
+			t.Fatalf("post-association question used stale conversation: %+v", c)
+		}
+	}
+}

@@ -27,8 +27,11 @@ type slackGateway struct {
 	messages map[string]postedMessage
 
 	// conversations is keyed by Squadron mission thread: a chain of related runs.
-	conversations       map[string]*conversation
+	conversations map[string]*conversation
+	// Squadron thread ID -> owning Squadron thread ID; selects a saved conversation record.
 	conversationAliases map[string]string
+	// Slack root message ID (<channel>/<ts>) -> owning Squadron thread ID.
+	conversationRoots map[string]string
 
 	// nil when mcp_url isn't set: missions cannot be started from Slack.
 	mcp *squadronMCP
@@ -46,6 +49,7 @@ func newSlackGateway() *slackGateway {
 		messages:            map[string]postedMessage{},
 		conversations:       map[string]*conversation{},
 		conversationAliases: map[string]string{},
+		conversationRoots:   map[string]string{},
 	}
 }
 
