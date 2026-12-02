@@ -139,17 +139,15 @@ func (g *slackGateway) withConversation(threadID, rootID string, operation func(
 				c.mu.Unlock()
 				return err
 			}
+			// This attachment may have moved A to B. Release A before
+			// retrying under B's lock to serialize with posts already using B.
+			if g.resolveThreadLocked(threadID) != resolvedThread {
+				g.mu.Unlock()
+				c.mu.Unlock()
+				continue
+			}
 		}
-		// This call may have attached A to B above. We still hold A's lock,
-		// which cannot serialize this post with operations already using B.
-		changed := g.resolveThreadLocked(threadID) != resolvedThread
 		g.mu.Unlock()
-		if changed {
-			// Attachment selected another conversation. Release the old lock
-			// before acquiring its destination's lock, avoiding cross-root waits.
-			c.mu.Unlock()
-			continue
-		}
 		defer c.mu.Unlock()
 		return operation()
 	}

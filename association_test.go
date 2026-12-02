@@ -490,3 +490,22 @@ func TestFlatteningPersistenceFailureRestoresAllThreadAssociations(t *testing.T)
 		t.Fatalf("failed attachment changed routing or posted: %v", g.conversationAliases)
 	}
 }
+
+func TestIncomingThreadJoinsRootWithoutRedirectingExistingMembers(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.rememberThread("C", "CROOT/123.456")
+	ctx := context.Background()
+	for _, incomingThread := range []string{"A", "D"} {
+		if _, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: incomingThread, Payload: replyToRoot("CROOT/123.456")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if g.conversationAliases["A"] != "C" || g.conversationAliases["D"] != "C" || g.conversationAliases["C"] != "" {
+		t.Fatalf("joining D should preserve C as the destination: %v", g.conversationAliases)
+	}
+	for _, call := range calls() {
+		if call.method == "chat.postMessage" && (call.channel != "CROOT" || call.threadTS != "123.456") {
+			t.Fatalf("post did not use C's root: %+v", call)
+		}
+	}
+}

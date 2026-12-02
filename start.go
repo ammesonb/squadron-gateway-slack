@@ -184,49 +184,57 @@ func (g *slackGateway) onStartSubmitted(ctx context.Context, req *socketmode.Req
 	if channel == "" {
 		channel = g.channelID
 	}
-	dm := strings.HasPrefix(channel, "D")
+	form.Channel = channel
 	missionThreadID := uuid.NewString()
 	err := g.withConversation(missionThreadID, "", func() error {
-		started, err := g.mcp.startMission(ctx, form.Mission, inputs, missionThreadID)
-		if err != nil {
-			if errs := startFieldErrors(cb, err); errs != nil {
-				g.ack(req, slack.NewErrorsViewSubmissionResponse(errs))
-				return nil
-			}
-			g.ack(req)
-			text := fmt.Sprintf("Couldn't start `%s`: %v", form.Mission, err)
-			if dm {
-				g.postToDM(ctx, cb.User.ID, text)
-			} else {
-				g.ephemeral(ctx, channel, cb.User.ID, text)
-			}
-			return nil
-		}
-		g.ack(req)
-		// Slack delivers a post addressed to a user ID to that user's DM with
-		// the app; the DM's own channel ID comes back for the thread's later posts.
-		target := channel
-		if dm {
-			target = cb.User.ID
-		}
-		missionID := started.MissionID
-		run := missionLine(form.Mission, missionID, started.RunURL)
-		channel, ts, err := g.client.PostMessageContext(ctx, target,
-			slack.MsgOptionText(run+"\n"+requesterText(cb.User.ID), false))
-		if err != nil {
-			log.Printf("post request message for %s: %v", missionID, err)
-			return nil
-		}
-		thread := slackThreadRef(channel, ts)
-		g.rememberMission(missionThreadID, missionID, form.Mission, started.RunURL)
-		g.rememberRequest(missionThreadID, thread, cb.User.ID)
-		g.rememberRootContent(thread, "", nil)
-		return nil
+		return g.startMissionInConversation(ctx, req, cb, form, inputs, missionThreadID)
 	})
 	if err != nil {
 		g.ack(req)
 		g.ephemeral(ctx, channel, cb.User.ID, err.Error())
 	}
+}
+
+// startMissionInConversation keeps the conversation scope through mission start
+// and root recording, so early mission messages wait for the starter root.
+func (g *slackGateway) startMissionInConversation(ctx context.Context, req *socketmode.Request, cb slack.InteractionCallback, form startForm, inputs map[string]any, missionThreadID string) error {
+	channel := form.Channel
+	dm := strings.HasPrefix(channel, "D")
+	started, err := g.mcp.startMission(ctx, form.Mission, inputs, missionThreadID)
+	if err != nil {
+		if errs := startFieldErrors(cb, err); errs != nil {
+			g.ack(req, slack.NewErrorsViewSubmissionResponse(errs))
+			return nil
+		}
+		g.ack(req)
+		text := fmt.Sprintf("Couldn't start `%s`: %v", form.Mission, err)
+		if dm {
+			g.postToDM(ctx, cb.User.ID, text)
+		} else {
+			g.ephemeral(ctx, channel, cb.User.ID, text)
+		}
+		return nil
+	}
+	g.ack(req)
+	// Slack delivers a post addressed to a user ID to that user's DM with
+	// the app; the DM's own channel ID comes back for the thread's later posts.
+	target := channel
+	if dm {
+		target = cb.User.ID
+	}
+	missionID := started.MissionID
+	run := missionLine(form.Mission, missionID, started.RunURL)
+	channel, ts, err := g.client.PostMessageContext(ctx, target,
+		slack.MsgOptionText(run+"\n"+requesterText(cb.User.ID), false))
+	if err != nil {
+		log.Printf("post request message for %s: %v", missionID, err)
+		return nil
+	}
+	thread := slackThreadRef(channel, ts)
+	g.rememberMission(missionThreadID, missionID, form.Mission, started.RunURL)
+	g.rememberRequest(missionThreadID, thread, cb.User.ID)
+	g.rememberRootContent(thread, "", nil)
+	return nil
 }
 
 func (g *slackGateway) postToDM(ctx context.Context, user, text string) {
