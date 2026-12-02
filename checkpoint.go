@@ -38,7 +38,7 @@ func (g *slackGateway) loadCheckpoint() {
 	defer g.mu.Unlock()
 	g.latest = cp.Latest
 	for source, target := range cp.Aliases {
-		if source != target && cp.Conversations[target] != nil && cp.Conversations[target].Root != "" && cp.Aliases[target] == "" {
+		if source != target && cp.Conversations[target] != nil && cp.Conversations[target].Root != "" {
 			g.conversationAliases[source] = target
 		}
 	}

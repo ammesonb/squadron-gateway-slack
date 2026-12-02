@@ -29,7 +29,6 @@ type slackGateway struct {
 	// conversations is keyed by Squadron mission thread: a chain of related runs.
 	conversations       map[string]*conversation
 	conversationAliases map[string]string
-	attachMu            sync.Mutex
 
 	// nil when mcp_url isn't set: missions cannot be started from Slack.
 	mcp *squadronMCP

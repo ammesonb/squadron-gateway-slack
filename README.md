@@ -160,17 +160,17 @@ input its `value`.
 
 ### Resume a saved case conversation
 
-When a new run recovers an existing case, use its saved Slack root ID to attach before
-posting or asking a human:
+Include the saved Slack root ID when posting the next case update through
+`builtins.gateway.post`:
 
 ```json
-{"attach_root": "C012345/1793100000.000001"}
+{"root_message_id": "C012345/1793100000.000001", "text": "Ready for review."}
 ```
 
-Send this payload through `builtins.gateway.post`. It sends no message; future updates
-and questions use the saved conversation, including after a gateway restart. The root
-must be recorded in the gateway checkpoint. Existing starter messages remain untouched.
-See [attachment behavior](docs/technical-reference.md#attach-a-resumed-case-to-its-saved-conversation).
+This posts in the existing conversation and saves the association for later messages,
+human asks, and forwarded missions, including after a gateway restart. The root must be
+recorded in the gateway checkpoint. Existing starter messages remain untouched.
+See [saved-conversation posting](docs/technical-reference.md#post-into-a-saved-case-conversation).
 
 ## Answering questions
 

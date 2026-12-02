@@ -136,8 +136,8 @@ func (g *slackGateway) postNotification(ctx context.Context, rec gatewaysdk.Noti
 
 // slackPostDescription + slackPostSchema are advertised to squadron via
 // MessageToolSpec so the LLM knows how to format a Slack post.
-const slackPostDescription = "Post a Slack message, or attach this mission chain to a saved conversation without posting. " +
-	"To attach, send only `attach_root` with the saved root message ID (<channel>/<ts>); it must be a root known to this gateway. Call before subsequent posts or human asks. Returns that root ID without posting or editing. " +
+const slackPostDescription = "Post a Slack message. " +
+	"Optionally set `root_message_id` to a saved root known to this gateway. This associates the current Squadron thread with that conversation before posting; later posts, questions and notifications reuse it. " +
 	"`text` is the message body and supports Slack mrkdwn (*bold*, _italics_, `code`, > quotes, <url|label> links). " +
 	"Messages share the conversation of the current mission thread (chain of related runs). Set `root` to replace its complete top-level content instead of replying. " +
 	"The result gives the message's id, which builtins.gateway.edit takes to change it later. " +
@@ -154,7 +154,7 @@ const slackPostDescription = "Post a Slack message, or attach this mission chain
 const slackPostSchema = `{
   "type": "object",
   "properties": {
-    "attach_root": {"type": "string", "minLength": 1, "description": "Attach this mission chain to a known saved Slack root (<channel>/<ts>) without posting. Send this field alone; subsequent posts, questions and notifications use that root."},
+    "root_message_id": {"type": "string", "minLength": 1, "description": "Optional saved root ID (<channel>/<ts>) known to this gateway. Associates the current Squadron thread with that conversation, then posts there. Later posts and human asks reuse the association."},
     "text": {"type": "string", "description": "Message body (Slack mrkdwn supported). When blocks are set, this is the notification/preview fallback."},
     "channel": {"type": "string", "description": "Optional channel name or id to open the request's thread in. Used only when the mission thread has no Slack conversation yet; otherwise the post goes in the existing thread."},
     "root": {"type": "boolean", "description": "Replace the request's top-level message with this post, or post it when the request has none, instead of replying in its thread."},
@@ -164,14 +164,12 @@ const slackPostSchema = `{
       "items": {"type": "object"}
     }
   },
-  "oneOf": [
-    {"required": ["text"], "not": {"required": ["attach_root"]}},
-    {"required": ["attach_root"], "maxProperties": 1}
-  ]
+  "required": ["text"]
 }`
 
 type slackPostPayload struct {
-	Text string `json:"text"`
+	Text          string `json:"text"`
+	RootMessageID string `json:"root_message_id,omitempty"`
 	// Channel chooses the destination only when creating a new conversation.
 	Channel string          `json:"channel,omitempty"`
 	Root    bool            `json:"root,omitempty"`
@@ -182,26 +180,17 @@ type slackPostPayload struct {
 // in the mission thread's Slack conversation. The first post creates the root
 // in the override or default channel. It returns the posted or updated message ID.
 func (g *slackGateway) postMessage(ctx context.Context, req gatewaysdk.PostMessageRequest) (string, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(req.Payload), &fields); err != nil {
-		return "", fmt.Errorf("parse message payload: %w", err)
-	}
-	if raw, ok := fields["attach_root"]; ok {
-		var root string
-		if err := json.Unmarshal(raw, &root); err != nil || root == "" {
-			return "", fmt.Errorf("attach_root must be a nonempty root message ID")
-		}
-		if len(fields) != 1 || len(req.Attachments) != 0 {
-			return "", fmt.Errorf("attach_root must be sent alone, without message content or attachments")
-		}
-		return g.attachConversation(req, root)
-	}
-	unlock := g.lockConversation(req.ThreadID)
-	defer unlock()
 	var p slackPostPayload
 	if err := json.Unmarshal([]byte(req.Payload), &p); err != nil {
 		return "", fmt.Errorf("parse message payload: %w", err)
 	}
+	if p.RootMessageID != "" {
+		if err := g.associateRoot(req.ThreadID, p.RootMessageID); err != nil {
+			return "", err
+		}
+	}
+	unlock := g.lockConversation(req.ThreadID)
+	defer unlock()
 	g.mu.Lock()
 	client := g.client
 	channel := g.channelID
@@ -264,21 +253,14 @@ func (g *slackGateway) postMessage(ctx context.Context, req gatewaysdk.PostMessa
 // editMessage replaces content at the supplied message ID.
 // Channel and root overrides are rejected because an edit preserves the destination.
 func (g *slackGateway) editMessage(ctx context.Context, req gatewaysdk.EditMessageRequest) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(req.Payload), &fields); err != nil {
-		return fmt.Errorf("parse message payload: %w", err)
-	}
-	if _, ok := fields["attach_root"]; ok {
-		return fmt.Errorf("attach_root is a post operation, not an edit")
-	}
 	unlock := g.lockConversation(req.ThreadID)
 	defer unlock()
 	var p slackPostPayload
 	if err := json.Unmarshal([]byte(req.Payload), &p); err != nil {
 		return fmt.Errorf("parse message payload: %w", err)
 	}
-	if p.Channel != "" || p.Root {
-		return fmt.Errorf("an edit changes only text, blocks and attachments; channel and root apply to posts")
+	if p.Channel != "" || p.Root || p.RootMessageID != "" {
+		return fmt.Errorf("an edit changes only text, blocks and attachments; channel, root and root_message_id apply to posts")
 	}
 	channel, ts := splitSlackThreadRef(req.MessageID)
 	if channel == "" || ts == "" {

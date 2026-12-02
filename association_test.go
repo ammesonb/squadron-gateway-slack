@@ -1,0 +1,211 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	gatewaysdk "github.com/mlund01/squadron-gateway-sdk"
+)
+
+func replyToRoot(root string) string {
+	return fmt.Sprintf(`{"root_message_id":%q,"text":"Ready for review."}`, root)
+}
+
+func TestPostToSavedRootRoutesLaterCommunicationAfterRestart(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.checkpointPath = filepath.Join(t.TempDir(), "gateway.json")
+	ctx := context.Background()
+	root, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: "old", MissionID: "old-run", Payload: `{"text":"Saved case"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.rememberRequest("old", root, "UOWNER")
+	starter, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: "new", MissionID: "new-run", Payload: `{"text":"New starter"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(calls())
+	for i := 0; i < 2; i++ {
+		id, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: "new", MissionID: "new-run", Payload: replyToRoot(root)})
+		if err != nil || id == root || id == "" {
+			t.Fatalf("post should return reply ID: %q %v", id, err)
+		}
+	}
+	if g.conversations["new"].Root != starter {
+		t.Fatal("starter changed")
+	}
+	restored := newSlackGateway()
+	restored.checkpointPath = g.checkpointPath
+	restored.client, restored.channelID = g.client, g.channelID
+	restored.loadCheckpoint()
+	if restored.threadForMissionThread("new") != root {
+		t.Fatal("association lost after restart")
+	}
+	if _, err := restored.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: "new", MissionID: "followup-run", Payload: `{"text":"Follow-up"}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.postQuestion(ctx, gatewaysdk.HumanInputRecord{ThreadID: "new", MissionID: "followup-run", ToolCallID: "q", Question: "What's next?"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.postNotification(ctx, gatewaysdk.NotificationRecord{ThreadID: "new", MissionID: "followup-run", Event: "mission_completed"}); err != nil {
+		t.Fatal(err)
+	}
+	channel, ts := splitSlackThreadRef(root)
+	posts := 0
+	for _, c := range calls()[before:] {
+		if c.method == "chat.postMessage" {
+			posts++
+			if c.channel != channel || c.threadTS != ts {
+				t.Fatalf("escaped saved root: %+v", c)
+			}
+		}
+		if c.method == "chat.update" && c.ts != ts {
+			t.Fatalf("updated starter: %+v", c)
+		}
+	}
+	if posts != 5 {
+		t.Fatalf("got %d replies; want two explicit-root posts, followup, ask and notification", posts)
+	}
+	footer := restored.requestLines(root)
+	for _, want := range []string{"old-run", "new-run", "followup-run", "UOWNER"} {
+		if !strings.Contains(footer, want) {
+			t.Fatalf("missing %s in %s", want, footer)
+		}
+	}
+	if strings.Count(footer, "new-run") != 1 {
+		t.Fatal("duplicated run attribution")
+	}
+	if restored.conversations["old"].RootText != "Saved case" {
+		t.Fatal("root body lost")
+	}
+}
+
+func TestRootAssociationDoesNotMoveOtherThreadsOrPendingQuestions(t *testing.T) {
+	g, _ := editTestGateway(t)
+	g.checkpointPath = filepath.Join(t.TempDir(), "gateway.json")
+	ctx := context.Background()
+	g.rememberThread("original", "COLD/111.111")
+	g.rememberThread("other", "COTHER/222.222")
+	post := func(id, root string) {
+		t.Helper()
+		if _, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: id, MissionID: id, Payload: replyToRoot(root)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post("joined", "COLD/111.111")
+	if err := g.postQuestion(ctx, gatewaysdk.HumanInputRecord{ThreadID: "original", MissionID: "original", ToolCallID: "pending", Question: "Continue?"}); err != nil {
+		t.Fatal(err)
+	}
+	pending := g.messages["pending"]
+	post("original", "COTHER/222.222")
+	if g.threadForMissionThread("original") != "COTHER/222.222" || g.threadForMissionThread("joined") != "COLD/111.111" {
+		t.Fatal("association moved another thread")
+	}
+	if g.messages["pending"] != pending {
+		t.Fatal("moved existing question")
+	}
+	if _, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: "joined", Payload: replyToRoot("COTHER/222.222")}); err == nil {
+		t.Fatal("silently reassociated an already joined thread")
+	}
+	restored := newSlackGateway()
+	restored.checkpointPath = g.checkpointPath
+	restored.loadCheckpoint()
+	if restored.threadForMissionThread("original") != "COTHER/222.222" || restored.threadForMissionThread("joined") != "COLD/111.111" {
+		t.Fatal("restart changed independent associations")
+	}
+}
+
+func TestInvalidRootAssociationDoesNotPost(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.rememberThread("old", "CROOT/123.456")
+	for _, req := range []gatewaysdk.PostMessageRequest{
+		{Payload: replyToRoot("CROOT/123.456")},
+		{ThreadID: "new", Payload: replyToRoot("bad")},
+		{ThreadID: "new", Payload: replyToRoot("CROOT/999.999")},
+		{ThreadID: "new", Payload: replyToRoot("CROOT/123/456")},
+	} {
+		if _, err := g.postMessage(context.Background(), req); err == nil {
+			t.Fatalf("accepted %+v", req)
+		}
+	}
+	if err := g.editMessage(context.Background(), gatewaysdk.EditMessageRequest{ThreadID: "new", MessageID: "CROOT/123.456", Payload: replyToRoot("CROOT/123.456")}); err == nil {
+		t.Fatal("edit accepted root_message_id")
+	}
+	if len(calls()) != 0 || g.threadForMissionThread("new") != "" {
+		t.Fatal("invalid association published or changed destination")
+	}
+}
+
+func TestAssociationPersistenceFailurePreventsPost(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.rememberThread("old", "CROOT/123.456")
+	g.rememberThread("new", "CSTART/456.789")
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g.checkpointPath = filepath.Join(path, "checkpoint.json")
+	if _, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: "new", MissionID: "new-run", Payload: replyToRoot("CROOT/123.456")}); err == nil {
+		t.Fatal("reported success without persistence")
+	}
+	if g.threadForMissionThread("new") != "CSTART/456.789" || len(calls()) != 0 {
+		t.Fatal("failed persistence changed destination or published")
+	}
+}
+
+func TestConcurrentRootAssociationsShareDestinationLock(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.checkpointPath = filepath.Join(t.TempDir(), "gateway.json")
+	g.rememberThread("original", "CROOT/123.456")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("chain-%d", i)
+			if _, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: id, MissionID: id, Payload: replyToRoot("CROOT/123.456")}); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if len(g.conversations["original"].Missions) != 8 {
+		t.Fatal("lost run attribution")
+	}
+	for _, c := range calls() {
+		if c.method == "chat.postMessage" && (c.channel != "CROOT" || c.threadTS != "123.456") {
+			t.Fatalf("escaped shared root: %+v", c)
+		}
+	}
+}
+
+func TestRootMessageIDPreservesRootUpdateAndChannelBehavior(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.rememberThread("old", "COLD/123.456")
+	id, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: "new", Payload: `{"root_message_id":"COLD/123.456","root":true,"channel":"CIGNORED","text":"Updated status"}`})
+	if err != nil || id != "COLD/123.456" {
+		t.Fatalf("root update: %s %v", id, err)
+	}
+	for _, c := range calls() {
+		if c.method != "chat.update" || c.channel != "COLD" || c.ts != "123.456" {
+			t.Fatalf("unexpected destination: %+v", c)
+		}
+	}
+}
+
+func TestEditingOldRootDoesNotImplicitlyAssociate(t *testing.T) {
+	g, _ := editTestGateway(t)
+	g.rememberThread("old", "COLD/111.111")
+	g.rememberThread("new", "CNEW/222.222")
+	if err := g.editMessage(context.Background(), gatewaysdk.EditMessageRequest{ThreadID: "new", MessageID: "COLD/111.111", Payload: `{"text":"Status changed"}`}); err != nil {
+		t.Fatal(err)
+	}
+	if g.threadForMissionThread("new") != "CNEW/222.222" {
+		t.Fatal("edit changed routing")
+	}
+}
