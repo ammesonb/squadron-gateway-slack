@@ -276,7 +276,7 @@ func TestAssociationWhileSameThreadPosts(t *testing.T) {
 	}
 }
 
-func TestConversationOperationGatesAssociationThroughPostCompletion(t *testing.T) {
+func TestConversationLockGatesAssociationThroughPostCompletion(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -308,10 +308,12 @@ func TestConversationOperationGatesAssociationThroughPostCompletion(t *testing.T
 	case <-time.After(3 * time.Second):
 		t.Fatal("first post did not reach Slack")
 	}
-	gate, _ := g.conversationOperations.Load("resumed")
-	if gate.(*sync.Mutex).TryLock() {
-		gate.(*sync.Mutex).Unlock()
-		t.Fatal("operation gate released before Slack completed")
+	g.mu.Lock()
+	current := g.conversations[g.conversationKeyLocked("resumed")]
+	g.mu.Unlock()
+	if current.mu.TryLock() {
+		current.mu.Unlock()
+		t.Fatal("conversation lock released before Slack completed")
 	}
 	second := post("resumed", replyToRoot("CROOT/222.222"))
 	unrelated := post("unrelated", `{"text":"Independent"}`)
@@ -376,6 +378,60 @@ func TestAttachToRootWhoseOriginalThreadNowUsesAnotherRoot(t *testing.T) {
 	for _, call := range calls()[before:] {
 		if call.method == "chat.postMessage" && (call.channel != "COLD" || call.threadTS != "111.111") {
 			t.Fatalf("posted under a root other than the requested one: %+v", call)
+		}
+	}
+}
+
+func TestAttachedPostsWaitForDestinationConversation(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.rememberThread("source", "CSOURCE/111.111")
+	g.rememberThread("target", "CTARGET/222.222")
+	target := g.conversations["target"]
+	target.mu.Lock()
+	var release sync.Once
+	defer release.Do(target.mu.Unlock)
+	post := func(payload string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: "source", Payload: payload})
+			done <- err
+		}()
+		return done
+	}
+	attachment := post(replyToRoot("CTARGET/222.222"))
+	deadline := time.After(3 * time.Second)
+	for g.threadForMissionThread("source") != "CTARGET/222.222" {
+		select {
+		case <-deadline:
+			t.Fatal("attachment did not select destination")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	queued := post(`{"text":"Follow-up"}`)
+	select {
+	case err := <-attachment:
+		t.Fatalf("attachment posted without destination lock: %v", err)
+	case err := <-queued:
+		t.Fatalf("follow-up posted without destination lock: %v", err)
+	default:
+	}
+	release.Do(target.mu.Unlock)
+	for _, done := range []<-chan error{attachment, queued} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("destination lock handoff deadlocked")
+		}
+	}
+	if len(calls()) != 2 {
+		t.Fatalf("wanted two posts, got %d calls", len(calls()))
+	}
+	for _, call := range calls() {
+		if call.channel != "CTARGET" || call.threadTS != "222.222" {
+			t.Fatalf("post escaped destination: %+v", call)
 		}
 	}
 }

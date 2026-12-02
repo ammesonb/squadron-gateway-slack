@@ -14,7 +14,7 @@ func (g *slackGateway) conversationKeyLocked(threadID string) string {
 }
 
 // associateRootLocked records the optional destination as part of opening a
-// conversation operation. The operation gate and g.mu are already held.
+// conversation operation. The current conversation lock and g.mu are already held.
 func (g *slackGateway) associateRootLocked(threadID, root string) error {
 	channel, ts := splitSlackThreadRef(root)
 	if channel == "" || ts == "" || strings.Contains(ts, "/") {
