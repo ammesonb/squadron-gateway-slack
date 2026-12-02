@@ -50,8 +50,8 @@ Slack receives the message. A checkpoint-write failure prevents posting and leav
 previous association intact. If Slack delivery fails after association, the association
 remains saved for subsequent calls.
 
-An associated thread can repeat the same ID; a different ID is rejected. Posting adds
-the current run to the destination's footer.
+One Squadron thread can attach to one Slack root. Replacing that attachment is not
+currently supported. Posting adds the current run to the destination's footer.
 
 `text`, `blocks`, and files work as usual. `root: true` updates the selected root instead
 of replying, and the existing conversation's channel takes precedence over `channel`.
