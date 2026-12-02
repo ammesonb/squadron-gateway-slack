@@ -27,33 +27,18 @@ conversation, so the ID carries the channel too.
 
 ## Post into a saved case conversation
 
-When resuming a case in a new Squadron mission thread, include the saved root message
-ID in its first post:
+To reuse an existing Slack conversation from a new Squadron thread, supply its saved
+root ID in `builtins.gateway.post`:
 
 ```json
 {"root_message_id": "C012345/1793100000.000001", "text": "Ready for review."}
 ```
 
-The gateway associates the current Squadron thread with the saved conversation, then
-posts the reply and returns its message ID. Subsequent posts, human asks, and notifications
-use that conversation, including after a gateway restart.
-Each call still posts a message; repeating the ID preserves the association but does not
-deduplicate replies. Omit the field to retain the existing routing behavior.
+The association is saved for subsequent messages and human asks.
 
-The ID must be a root recorded in this gateway's checkpoint. Unknown roots and reply IDs
-are rejected without posting. Restore the gateway checkpoint if it was lost. Validation
-uses saved records, not a Slack history lookup; a deleted or inaccessible root fails when
-Slack receives the message. A checkpoint-write failure prevents posting and leaves the
-previous association intact. If Slack delivery fails after association, the association
-remains saved for subsequent calls.
-
-One Squadron thread can attach to one Slack root. Replacing that attachment is not
-currently supported. Posting adds the current run to the destination's footer.
-
-`text`, `blocks`, and files work as usual. `root: true` updates the selected root instead
-of replying, and the existing conversation's channel takes precedence over `channel`.
-`root_message_id` applies to `gateway.post` only; editing a saved message does not establish
-an association.
+- The root must exist in the gateway checkpoint; reply IDs cannot be used.
+- One Squadron thread can attach to one Slack root. Replacing that attachment is not supported.
+- Set the association through `gateway.post`; editing a message by ID does not establish it.
 
 ## `builtins.gateway.edit` payload
 
