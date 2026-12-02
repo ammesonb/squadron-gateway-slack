@@ -5,8 +5,7 @@ import (
 	"strings"
 )
 
-// An association selects a saved conversation record directly; it does not
-// follow or modify the associations of other Squadron threads. Call with g.mu held.
+// Resolve the saved conversation record for this Squadron thread. Call with g.mu held.
 func (g *slackGateway) conversationKeyLocked(threadID string) string {
 	if target := g.conversationAliases[threadID]; target != "" {
 		return target
@@ -14,10 +13,8 @@ func (g *slackGateway) conversationKeyLocked(threadID string) string {
 	return threadID
 }
 
-// associateRoot preserves the selected conversation's content and attribution.
-// Only the requesting Squadron thread gains an association; normal posting adds
-// its run to the destination's existing mission list. It acquires its own locks;
-// callers must not hold g.mu or a conversation lock.
+// associateRoot persists the destination used for this thread's subsequent messages.
+// It acquires its own locks; callers must not hold g.mu or a conversation lock.
 func (g *slackGateway) associateRoot(threadID, root string) error {
 	if threadID == "" {
 		return fmt.Errorf("root_message_id requires a Squadron thread ID")

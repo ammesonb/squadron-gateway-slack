@@ -50,15 +50,13 @@ Slack receives the message. A checkpoint-write failure prevents posting and leav
 previous association intact. If Slack delivery fails after association, the association
 remains saved for subsequent calls.
 
-Only the current Squadron thread gains an association. Other thread associations,
-existing starter messages, and already-posted questions stay where they are. An already
-associated thread can repeat the same ID, but a different ID is rejected. The existing
-posting path adds the current run to the destination's footer; prior missions are not moved.
+An associated thread can repeat the same ID; a different ID is rejected. Posting adds
+the current run to the destination's footer.
 
 `text`, `blocks`, and files work as usual. `root: true` updates the selected root instead
 of replying, and the existing conversation's channel takes precedence over `channel`.
 `root_message_id` applies to `gateway.post` only; editing a saved message does not establish
-an association. No Squadron or SDK change is required.
+an association.
 
 ## `builtins.gateway.edit` payload
 
