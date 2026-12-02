@@ -10,6 +10,8 @@ import (
 
 // conversation holds the Slack destination shared by a mission thread
 // (a chain of Squadron runs). Root is a Slack channel/timestamp reference.
+// g.mu protects its fields and map membership; mu serializes complete Slack
+// operations, including I/O, so root creation and attachment cannot overlap.
 type conversation struct {
 	mu          sync.Mutex
 	Root        string          `json:"root,omitempty"`
@@ -117,6 +119,8 @@ func (g *slackGateway) lockConversation(threadID, rootID string) (func(), error)
 
 		c.mu.Lock()
 		g.mu.Lock()
+		// Another operation may have attached A to B while this post waited
+		// for A's lock. Retry under B's lock before using the new destination.
 		if g.resolveThreadLocked(threadID) != resolvedThread {
 			g.mu.Unlock()
 			c.mu.Unlock()
@@ -129,6 +133,8 @@ func (g *slackGateway) lockConversation(threadID, rootID string) (func(), error)
 				return nil, err
 			}
 		}
+		// This call may have attached A to B above. We still hold A's lock,
+		// which cannot serialize this post with operations already using B.
 		changed := g.resolveThreadLocked(threadID) != resolvedThread
 		g.mu.Unlock()
 		if changed {
@@ -169,6 +175,9 @@ func (g *slackGateway) startThread(ctx context.Context, missionThreadID, title s
 	return root, nil
 }
 
+// rememberThread records a newly posted root and its reverse lookup together.
+// The caller holds the conversation lock from root selection through recording
+// so another post cannot create a second root or attach this thread meanwhile.
 func (g *slackGateway) rememberThread(missionThreadID, root string) {
 	if missionThreadID == "" {
 		return
@@ -202,6 +211,9 @@ func splitSlackThreadRef(ref string) (channel, ts string) {
 	return channel, ts
 }
 
+// rememberRequest publishes the root and requester together under g.mu, so
+// lookups cannot see partial state. The caller holds the conversation lock
+// through posting and recording to keep concurrent messages on that root.
 func (g *slackGateway) rememberRequest(missionThreadID, root, userID string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
