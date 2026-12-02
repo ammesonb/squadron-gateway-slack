@@ -32,7 +32,8 @@ type slackGateway struct {
 	conversationAliases map[string]string
 	// Slack root message ID (<channel>/<ts>) -> owning Squadron thread ID.
 	conversationRoots map[string]string
-	// Squadron thread ID -> *sync.Mutex; serializes destination selection and use.
+	// Squadron thread ID -> *sync.Mutex; holds its destination stable through I/O.
+	// c.mu alone cannot do this: association selects a different c and mutex.
 	conversationOperations sync.Map
 
 	// nil when mcp_url isn't set: missions cannot be started from Slack.

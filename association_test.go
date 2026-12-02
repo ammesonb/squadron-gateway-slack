@@ -346,3 +346,36 @@ func TestConversationOperationGatesAssociationThroughPostCompletion(t *testing.T
 		t.Fatal("association was not applied after the first post completed")
 	}
 }
+
+func TestAttachToRootWhoseOriginalThreadNowUsesAnotherRoot(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.checkpointPath = filepath.Join(t.TempDir(), "gateway.json")
+	g.rememberThread("original", "COLD/111.111")
+	g.rememberThread("other", "COTHER/222.222")
+	ctx := context.Background()
+	if _, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: "original", Payload: replyToRoot("COTHER/222.222")}); err != nil {
+		t.Fatal(err)
+	}
+	before := len(calls())
+	for _, restart := range []bool{false, true} {
+		if restart {
+			restored := newSlackGateway()
+			restored.checkpointPath = g.checkpointPath
+			restored.client, restored.channelID = g.client, g.channelID
+			restored.loadCheckpoint()
+			g = restored
+		}
+		id := fmt.Sprintf("joined-after-restart-%t", restart)
+		if _, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: id, Payload: replyToRoot("COLD/111.111")}); err != nil {
+			t.Fatal(err)
+		}
+		if g.threadForMissionThread(id) != "COLD/111.111" {
+			t.Fatal("attachment followed the original thread instead of the requested root")
+		}
+	}
+	for _, call := range calls()[before:] {
+		if call.method == "chat.postMessage" && (call.channel != "COLD" || call.threadTS != "111.111") {
+			t.Fatalf("posted under a root other than the requested one: %+v", call)
+		}
+	}
+}
