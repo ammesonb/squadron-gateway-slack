@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// Resolve the saved conversation record for this Squadron thread. Call with g.mu held.
-func (g *slackGateway) conversationKeyLocked(threadID string) string {
+// Resolve a Squadron thread to its canonical destination. Call with g.mu held.
+func (g *slackGateway) resolveThreadLocked(threadID string) string {
 	if target := g.conversationAliases[threadID]; target != "" {
 		return target
 	}
@@ -20,37 +20,44 @@ func (g *slackGateway) associateRootLocked(threadID, root string) error {
 	if channel == "" || ts == "" || strings.Contains(ts, "/") {
 		return fmt.Errorf("root_message_id must be <channel>/<ts>")
 	}
-	targetKey := g.conversationRoots[root]
-	if targetKey == "" {
+	rootThread := g.conversationRoots[root]
+	if rootThread == "" {
 		return fmt.Errorf("unknown root_message_id %q; restore the gateway checkpoint before posting", root)
 	}
-	targetKey = g.conversationKeyLocked(targetKey)
-	currentKey := g.conversationKeyLocked(threadID)
-	if currentKey == targetKey {
+	resolvedRootThread := g.resolveThreadLocked(rootThread)
+	// Resolve existing attachments too: repeating the same destination is valid.
+	currentThread := g.resolveThreadLocked(threadID)
+	if currentThread == resolvedRootThread {
 		return nil
 	}
 	if g.conversationAliases[threadID] != "" {
-		return fmt.Errorf("Squadron thread is already associated with root %q", g.conversations[currentKey].Root)
+		return fmt.Errorf("Squadron thread is already associated with root %q", g.conversations[currentThread].Root)
 	}
 
-	// Threads sharing this conversation move together. Its lock is held, so
-	// their queued operations will recheck and acquire the new destination.
-	previous := make(map[string]string)
-	for source, target := range g.conversationAliases {
-		if target == threadID {
-			previous[source] = target
-			g.conversationAliases[source] = targetKey
-		}
-	}
-	g.conversationAliases[threadID] = targetKey
+	threadsToReassign := g.reassignAttachedThreadsLocked(threadID, resolvedRootThread)
+	g.conversationAliases[threadID] = resolvedRootThread
 	if err := g.writeCheckpointLocked(); err != nil {
 		delete(g.conversationAliases, threadID)
-		for source, target := range previous {
-			g.conversationAliases[source] = target
+		for _, attachedThread := range threadsToReassign {
+			g.conversationAliases[attachedThread] = threadID
 		}
 		return fmt.Errorf("persist conversation association: %w", err)
 	}
 	return nil
+}
+
+// reassignAttachedThreadsLocked keeps aliases direct: if A -> C and C attaches
+// to D, change A -> D too. Hold C's conversation lock and g.mu so posts using
+// that destination finish before it changes. Return affected threads for rollback.
+func (g *slackGateway) reassignAttachedThreadsLocked(currentThread, resolvedRootThread string) []string {
+	var threadsToReassign []string
+	for thread, rootThread := range g.conversationAliases {
+		if rootThread == currentThread {
+			threadsToReassign = append(threadsToReassign, thread)
+			g.conversationAliases[thread] = resolvedRootThread
+		}
+	}
+	return threadsToReassign
 }
 
 // canonicalThread follows checkpoint aliases independently of map iteration

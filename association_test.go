@@ -316,7 +316,7 @@ func TestConversationLockGatesAssociationThroughPostCompletion(t *testing.T) {
 				t.Fatal("first post did not reach Slack")
 			}
 			g.mu.Lock()
-			current := g.conversations[g.conversationKeyLocked("resumed")]
+			current := g.conversations[g.resolveThreadLocked("resumed")]
 			g.mu.Unlock()
 			if current.mu.TryLock() {
 				current.mu.Unlock()
