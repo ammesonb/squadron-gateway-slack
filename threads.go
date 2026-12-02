@@ -33,10 +33,10 @@ func (g *slackGateway) rememberMission(threadID, missionID, name, runURL string)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	c := g.conversations[threadID]
+	c := g.conversations[g.conversationKeyLocked(threadID)]
 	if c == nil {
 		c = &conversation{}
-		g.conversations[threadID] = c
+		g.conversations[g.conversationKeyLocked(threadID)] = c
 	}
 	for i := range c.Missions {
 		m := &c.Missions[i]
@@ -80,7 +80,7 @@ func (g *slackGateway) rememberRootContent(root, text string, blocks json.RawMes
 // The caller holds the conversation lock through the Slack update.
 func (g *slackGateway) refreshRoot(ctx context.Context, threadID string) error {
 	g.mu.Lock()
-	c := g.conversations[threadID]
+	c := g.conversations[g.conversationKeyLocked(threadID)]
 	if c == nil || c.Root == "" || !c.FooterDirty {
 		g.mu.Unlock()
 		return nil
@@ -102,21 +102,30 @@ func (g *slackGateway) lockConversation(missionThreadID string) func() {
 	if missionThreadID == "" {
 		return func() {}
 	}
-	g.mu.Lock()
-	c := g.conversations[missionThreadID]
-	if c == nil {
-		c = &conversation{}
-		g.conversations[missionThreadID] = c
+	for {
+		g.mu.Lock()
+		key := g.conversationKeyLocked(missionThreadID)
+		c := g.conversations[key]
+		if c == nil {
+			c = &conversation{}
+			g.conversations[key] = c
+		}
+		g.mu.Unlock()
+		c.mu.Lock()
+		g.mu.Lock()
+		unchanged := key == g.conversationKeyLocked(missionThreadID)
+		g.mu.Unlock()
+		if unchanged {
+			return c.mu.Unlock
+		}
+		c.mu.Unlock()
 	}
-	g.mu.Unlock()
-	c.mu.Lock()
-	return c.mu.Unlock
 }
 
 func (g *slackGateway) threadForMissionThread(missionThreadID string) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if c := g.conversations[missionThreadID]; c != nil {
+	if c := g.conversations[g.conversationKeyLocked(missionThreadID)]; c != nil {
 		return c.Root
 	}
 	return ""
@@ -147,10 +156,10 @@ func (g *slackGateway) rememberThread(missionThreadID, root string) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	c := g.conversations[missionThreadID]
+	c := g.conversations[g.conversationKeyLocked(missionThreadID)]
 	if c == nil {
 		c = &conversation{}
-		g.conversations[missionThreadID] = c
+		g.conversations[g.conversationKeyLocked(missionThreadID)] = c
 	}
 	c.Root = root
 	g.writeCheckpointLocked()
@@ -168,10 +177,10 @@ func splitSlackThreadRef(ref string) (channel, ts string) {
 func (g *slackGateway) rememberRequest(missionThreadID, root, userID string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	c := g.conversations[missionThreadID]
+	c := g.conversations[g.conversationKeyLocked(missionThreadID)]
 	if c == nil {
 		c = &conversation{}
-		g.conversations[missionThreadID] = c
+		g.conversations[g.conversationKeyLocked(missionThreadID)] = c
 	}
 	c.Root, c.Requester = root, userID
 	g.writeCheckpointLocked()
@@ -196,7 +205,7 @@ func (g *slackGateway) requestLines(root string) string {
 func (g *slackGateway) threadLines(threadID string) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return conversationLines(g.conversations[threadID])
+	return conversationLines(g.conversations[g.conversationKeyLocked(threadID)])
 }
 
 func conversationLines(c *conversation) string {

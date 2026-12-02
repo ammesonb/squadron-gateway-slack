@@ -158,6 +158,20 @@ input its `value`.
    [Squadron's mission thread documentation](https://github.com/mlund01/squadron/blob/main/docs/content/cli/mission.mdx#mission-threads)
    for joining runs to a mission thread.
 
+### Resume a saved case conversation
+
+When a new run recovers an existing case, use its saved Slack root ID to attach before
+posting or asking a human:
+
+```json
+{"attach_root": "C012345/1793100000.000001"}
+```
+
+Send this payload through `builtins.gateway.post`. It sends no message; future updates
+and questions use the saved conversation, including after a gateway restart. The root
+must be recorded in the gateway checkpoint. Existing starter messages remain untouched.
+See [attachment behavior](docs/technical-reference.md#attach-a-resumed-case-to-its-saved-conversation).
+
 ## Answering questions
 
 - A question with choices has a button per choice, or a dropdown if it allows

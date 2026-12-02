@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -11,6 +12,7 @@ import (
 type checkpoint struct {
 	Latest        time.Time                `json:"latest"`
 	Conversations map[string]*conversation `json:"conversations,omitempty"`
+	Aliases       map[string]string        `json:"conversation_aliases,omitempty"`
 }
 
 func (g *slackGateway) readCheckpoint() checkpoint {
@@ -35,6 +37,11 @@ func (g *slackGateway) loadCheckpoint() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.latest = cp.Latest
+	for source, target := range cp.Aliases {
+		if source != target && cp.Conversations[target] != nil && cp.Conversations[target].Root != "" && cp.Aliases[target] == "" {
+			g.conversationAliases[source] = target
+		}
+	}
 	for id, c := range cp.Conversations {
 		if c != nil {
 			g.conversations[id] = c
@@ -57,19 +64,35 @@ func (g *slackGateway) advanceCheckpoint(t time.Time) {
 // writeCheckpointLocked must run under g.mu, in the same critical section
 // as the change it persists; otherwise a slower writer could overwrite a
 // newer state on disk with its older snapshot.
-func (g *slackGateway) writeCheckpointLocked() {
+func (g *slackGateway) writeCheckpointLocked() error {
 	if g.checkpointPath == "" {
-		return
+		return nil
 	}
 	data, err := json.Marshal(checkpoint{
 		Latest:        g.latest,
 		Conversations: g.conversations,
+		Aliases:       g.conversationAliases,
 	})
 	if err != nil {
-		return
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(g.checkpointPath), 0755); err != nil {
-		return
+		return err
 	}
-	_ = os.WriteFile(g.checkpointPath, data, 0644)
+	file, err := os.CreateTemp(filepath.Dir(g.checkpointPath), ".slack-checkpoint-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), g.checkpointPath); err != nil {
+		return fmt.Errorf("save checkpoint: %w", err)
+	}
+	return nil
 }

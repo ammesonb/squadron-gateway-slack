@@ -4,7 +4,8 @@
 
 | Field     | Type    | Meaning |
 | --------- | ------- | ------- |
-| `text`    | string  | Required. The message, in Slack mrkdwn. |
+| `text`    | string  | Required for a message. The message, in Slack mrkdwn. |
+| `attach_root` | string | Attach to a saved root without posting. Send this field alone; see below. |
 | `blocks`  | array   | Optional Block Kit blocks. `text` is still sent with them. |
 | `root`    | boolean | Replace the request's top-level message with this post instead of replying. Posts it if the request has none yet. |
 | `channel` | string  | Optional channel name or ID to open the request's thread in. Used only when the mission thread has no Slack conversation yet; otherwise the existing thread's channel wins. A name needs `channels:read`/`groups:read`, and one that can't be found falls back to the default channel. |
@@ -23,6 +24,34 @@ Every post returns the ID of the message it created or replaced, as
 `<channel>/<ts>`: the new top-level message, the reply, or the rewritten
 top-level message. Slack only guarantees a `ts` is unique within one
 conversation, so the ID carries the channel too.
+
+## Attach a resumed case to its saved conversation
+
+Before sending updates or asking a human, call `builtins.gateway.post` with only the
+saved root message ID:
+
+```json
+{"attach_root": "C012345/1793100000.000001"}
+```
+
+This attaches the current Squadron mission chain to that Slack conversation and returns
+the same root ID. Subsequent posts, human asks, notifications, and routed follow-up runs
+use it. The gateway saves the association in its checkpoint; repeating the call is safe.
+The operation does not post, edit, or delete a Slack message. A starter message already
+created by `/squadron` stays where it is, as do questions posted before attachment.
+
+The ID must identify a root already recorded in this gateway's conversation checkpoint.
+A reply ID or an unknown root is rejected; restore the gateway checkpoint if it was lost.
+Validation uses the gateway's saved records, not a Slack history lookup, so no additional
+read scopes are needed. A deleted or inaccessible Slack root will fail on the subsequent
+message operation. An attachment cannot be combined with text, blocks, channel, root,
+or files, and cannot be sent through `gateway.edit`.
+
+Attachment joins the current chain to the destination's shared conversation, including
+its saved body, requester and run list. Existing chains that already share that source
+conversation stay together. The next normal update refreshes the destination's run list;
+attachment itself leaves Slack untouched. Run IDs and Squadron mission-thread IDs do not
+change. Editing a root by ID alone does not attach its conversation.
 
 ## `builtins.gateway.edit` payload
 
@@ -75,6 +104,7 @@ removed.
 | ----- | ------- |
 | `latest` | Newest processed question event time, used for catch-up. Only moves forward. |
 | `conversations` | Mission thread ID → Slack root reference, body text/blocks, observed run IDs, names and URLs, optional requester, and pending footer update. Restores the conversation and run list on startup when the checkpoint file is available. |
+| `conversation_aliases` | Attached mission thread ID → canonical conversation key. Restored with the conversations so resumed messages keep their destination. |
 | `messages` | Tool call ID → posted question's channel and timestamp. Prevents duplicate questions within the process and locates them for answer edits. In memory only; questions posted before restart cannot be edited from this map. |
 
 Only conversations started through `/squadron` have a requester line. Each run
