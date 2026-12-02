@@ -28,6 +28,8 @@ type slackGateway struct {
 
 	// conversations is keyed by Squadron mission thread: a chain of related runs.
 	conversations map[string]*conversation
+	// Single-use restart forms, protected by mu.
+	restartSessions map[string]restartSession
 
 	// nil when mcp_url isn't set: missions cannot be started from Slack.
 	mcp *squadronMCP
@@ -42,8 +44,9 @@ type slackGateway struct {
 
 func newSlackGateway() *slackGateway {
 	return &slackGateway{
-		messages:      map[string]postedMessage{},
-		conversations: map[string]*conversation{},
+		restartSessions: map[string]restartSession{},
+		messages:        map[string]postedMessage{},
+		conversations:   map[string]*conversation{},
 	}
 }
 
@@ -123,6 +126,10 @@ func (g *slackGateway) Configure(ctx context.Context, settings map[string]string
 	if err := g.catchUp(ctx); err != nil {
 		// Best-effort: a missed catch-up doesn't block live events.
 		log.Printf("catch-up failed: %v", err)
+	}
+
+	if g.mcp != nil {
+		go g.refreshRestartControls(runCtx)
 	}
 
 	log.Printf("slack gateway ready (channel=%s, bot=%s)", channelID, authTest.UserID)

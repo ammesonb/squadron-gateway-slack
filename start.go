@@ -27,7 +27,9 @@ const (
 // startForm travels in the form's private_metadata, because a submission
 // doesn't say where /squadron was run.
 type startForm struct {
-	Mission string `json:"mission,omitempty"`
+	Mission      string `json:"mission,omitempty"`
+	RestartToken string `json:"restart_token,omitempty"`
+	SelectedRun  string `json:"selected_run,omitempty"`
 	// Channel is where /squadron was run, so the request stays there. A DM
 	// keeps it private to the requester.
 	Channel string `json:"channel,omitempty"`
@@ -211,15 +213,15 @@ func (g *slackGateway) onStartSubmitted(ctx context.Context, req *socketmode.Req
 		target = cb.User.ID
 	}
 	missionID := started.MissionID
-	run := missionLine(form.Mission, missionID, started.RunURL)
+	g.rememberMission(missionThreadID, missionID, form.Mission, started.RunURL)
+	g.rememberRequest(missionThreadID, "", cb.User.ID)
 	channel, ts, err := g.client.PostMessageContext(ctx, target,
-		slack.MsgOptionText(run+"\n"+requesterText(cb.User.ID), false))
+		g.rootMessageOptions(missionThreadID, "", nil)...)
 	if err != nil {
 		log.Printf("post request message for %s: %v", missionID, err)
 		return
 	}
 	thread := slackThreadRef(channel, ts)
-	g.rememberMission(missionThreadID, missionID, form.Mission, started.RunURL)
 	g.rememberRequest(missionThreadID, thread, cb.User.ID)
 	g.rememberRootContent(thread, "", nil)
 }

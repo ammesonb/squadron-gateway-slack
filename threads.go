@@ -88,7 +88,7 @@ func (g *slackGateway) refreshRoot(ctx context.Context, threadID string) error {
 	root, text, blocks, client := c.Root, c.RootText, c.RootBlocks, g.client
 	g.mu.Unlock()
 	channel, ts := splitSlackThreadRef(root)
-	if _, _, _, err := client.UpdateMessageContext(ctx, channel, ts, messageOptions(text, blocks, g.requestLines(root))...); err != nil {
+	if _, _, _, err := client.UpdateMessageContext(ctx, channel, ts, g.rootMessageOptions(threadID, text, blocks)...); err != nil {
 		return fmt.Errorf("update mission list: %w", err)
 	}
 	g.rememberRootContent(root, text, blocks)
@@ -131,7 +131,7 @@ func (g *slackGateway) startThread(ctx context.Context, missionThreadID, title s
 	if client == nil {
 		return "", fmt.Errorf("slack client not initialized")
 	}
-	posted, ts, err := client.PostMessageContext(ctx, channel, messageOptions(title, nil, g.threadLines(missionThreadID))...)
+	posted, ts, err := client.PostMessageContext(ctx, channel, g.rootMessageOptions(missionThreadID, title, nil)...)
 	if err != nil {
 		return "", fmt.Errorf("post thread root: %w", err)
 	}

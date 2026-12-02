@@ -65,6 +65,27 @@ but its response is lost, the gateway cannot record its ID; a later attempt may
 create another root. The lock does not provide exactly-once delivery across
 network failures.
 
+## Restarting from a Slack root
+
+The restart button carries the saved Squadron thread ID. The modal loads the
+conversation's recorded runs through MCP `get_run_details`, defaults to the
+latest start time, and shows up to 100 recent runs. Editable inputs use the
+current `get_mission_config` definition and the selected run's prior values;
+protected inputs come from Squadron's current configuration.
+
+Submission calls `run_mission` with the selected mission, edited inputs, and the
+same `thread_id`. The gateway records the new run and refreshes the existing root's
+links, preserving its body and requester. It creates no starter message.
+
+A form expires after 30 minutes and accepts one submission from its opener.
+Restarts are serialized per conversation, and known run statuses are checked
+again before starting. An uncertain MCP start response is not retried automatically;
+check run history before submitting a new form. Forms expire on gateway restart.
+
+No additional Slack scopes or Squadron API changes are required. With `mcp_url`
+configured, startup refreshes controls on saved roots. Root edits retain the button;
+thread replies do not include it.
+
 ## State
 
 The checkpoint saves `latest` and `conversations` when they change. A missing or

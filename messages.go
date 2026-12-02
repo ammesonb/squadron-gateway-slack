@@ -115,11 +115,10 @@ func (g *slackGateway) postNotification(ctx context.Context, rec gatewaysdk.Noti
 		),
 	}
 	rawBlocks, _ := json.Marshal(blocks)
-	lines := ""
+	opts := messageOptions(body, rawBlocks, "")
 	if thread == "" {
-		lines = g.threadLines(rec.ThreadID)
+		opts = g.rootMessageOptions(rec.ThreadID, body, rawBlocks)
 	}
-	opts := messageOptions(body, rawBlocks, lines)
 	if threadTS != "" {
 		opts = append(opts, slack.MsgOptionTS(threadTS))
 	}
@@ -199,13 +198,15 @@ func (g *slackGateway) postMessage(ctx context.Context, req gatewaysdk.PostMessa
 	}
 
 	g.rememberMission(req.ThreadID, req.MissionID, "", req.RunURL)
-	var lines string
-	if p.Root || thread == "" {
-		lines = g.threadLines(req.ThreadID)
-	} else if err := g.refreshRoot(ctx, req.ThreadID); err != nil {
-		return "", err
+	if !p.Root && thread != "" {
+		if err := g.refreshRoot(ctx, req.ThreadID); err != nil {
+			return "", err
+		}
 	}
-	opts := messageOptions(p.Text, p.Blocks, lines)
+	opts := messageOptions(p.Text, p.Blocks, "")
+	if p.Root || thread == "" {
+		opts = g.rootMessageOptions(req.ThreadID, p.Text, p.Blocks)
+	}
 
 	id := thread
 	switch {
@@ -278,7 +279,7 @@ func (g *slackGateway) editMessage(ctx context.Context, req gatewaysdk.EditMessa
 	}
 	// A request's top-level message keeps the gateway's lines through an
 	// edit, as it does through a root post.
-	opts := messageOptions(p.Text, p.Blocks, g.requestLines(req.MessageID))
+	opts := g.optionsForEditedMessage(req.MessageID, p.Text, p.Blocks)
 	if _, _, _, err := client.UpdateMessageContext(ctx, channel, ts, opts...); err != nil {
 		return fmt.Errorf("edit message: %w", err)
 	}
@@ -305,7 +306,7 @@ func (g *slackGateway) isQuestionLocked(channel, ts string) bool {
 
 // messageOptions builds a post's or edit's Slack content, adding the
 // gateway's lines after the mission's when there are any.
-func messageOptions(text string, rawBlocks json.RawMessage, lines string) []slack.MsgOption {
+func messageOptions(text string, rawBlocks json.RawMessage, lines string, controls ...slack.Block) []slack.MsgOption {
 	var blocks []slack.Block
 	if len(rawBlocks) > 0 {
 		var b slack.Blocks
@@ -323,6 +324,21 @@ func messageOptions(text string, rawBlocks json.RawMessage, lines string) []slac
 		if blocks != nil {
 			blocks = append(blocks, slack.NewContextBlock("", slack.NewTextBlockObject(slack.MarkdownType, lines, false, false)))
 		}
+	}
+	if len(controls) > 0 {
+		if blocks == nil {
+			// Plain-text roots need a visible block body when adding buttons.
+			remaining := []rune(text)
+			for len(remaining) > 0 {
+				n := len(remaining)
+				if n > 3000 {
+					n = 3000
+				}
+				blocks = append(blocks, slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, string(remaining[:n]), false, false), nil, nil))
+				remaining = remaining[n:]
+			}
+		}
+		blocks = append(blocks, controls...)
 	}
 	opts := []slack.MsgOption{slack.MsgOptionText(text, false)}
 	if blocks != nil {

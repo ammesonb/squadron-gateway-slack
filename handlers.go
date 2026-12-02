@@ -28,6 +28,10 @@ func (g *slackGateway) runSocketEvents(ctx context.Context) {
 				if !ok {
 					continue
 				}
+				if cb.Type == slack.InteractionTypeViewSubmission && cb.View.CallbackID == restartCallback {
+					g.onRestartSubmitted(ctx, evt.Request, cb)
+					continue
+				}
 				if cb.Type == slack.InteractionTypeViewSubmission && cb.View.CallbackID == startCallbackID {
 					g.onStartSubmitted(ctx, evt.Request, cb)
 					continue
@@ -75,6 +79,16 @@ func (g *slackGateway) onInteraction(ctx context.Context, cb slack.InteractionCa
 		return
 	}
 	action := cb.ActionCallback.BlockActions[0]
+
+	if action.ActionID == restartAction {
+		g.onRestartClicked(ctx, cb, action.Value)
+		return
+	}
+	if action.ActionID == restartRunAction {
+		form := readStartForm(cb.View.PrivateMetadata)
+		go g.loadRestartView(ctx, cb.User.ID, form.RestartToken, action.SelectedOption.Value, cb.View.ID, cb.View.Hash)
+		return
+	}
 
 	if action.ActionID == startMissionAction {
 		g.onMissionPicked(ctx, cb, action.SelectedOption.Value)
