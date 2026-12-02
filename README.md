@@ -168,10 +168,8 @@ in that thread's first case update through `builtins.gateway.post`:
 ```
 
 This associates the new mission thread with the existing Slack conversation and posts
-the update there. Later messages, human asks, and forwarded missions reuse it, including
-after a gateway restart. Forwarded missions already share their originating Squadron
-thread ID and reuse the association automatically. The root must be recorded in the
-gateway checkpoint.
+the update there. Subsequent messages and human asks use that conversation, including
+after a gateway restart. The root must be recorded in the gateway checkpoint.
 See [saved-conversation posting](docs/technical-reference.md#post-into-a-saved-case-conversation).
 
 ## Answering questions
