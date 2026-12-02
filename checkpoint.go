@@ -36,10 +36,11 @@ func (g *slackGateway) loadCheckpoint() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.latest = cp.Latest
-	// Targets name saved records, not aliases to traverse. A target thread may
-	// now use another root, but its original record still owns this attachment.
-	for source, target := range cp.Aliases {
-		if source != target && cp.Conversations[target] != nil && cp.Conversations[target].Root != "" {
+	// Flatten the complete saved map before restoring routing: A -> B -> C
+	// becomes A -> C and B -> C, even when B has no conversation record.
+	for source := range cp.Aliases {
+		target := canonicalThread(cp.Aliases, source)
+		if target != "" && source != target && cp.Conversations[target] != nil && cp.Conversations[target].Root != "" {
 			g.conversationAliases[source] = target
 		}
 	}

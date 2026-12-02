@@ -90,7 +90,7 @@ func TestPostToSavedRootRoutesLaterCommunicationAfterRestart(t *testing.T) {
 	}
 }
 
-func TestRootAssociationDoesNotMoveOtherThreadsOrPendingQuestions(t *testing.T) {
+func TestRootAssociationFlattensJoinedThreads(t *testing.T) {
 	g, _ := editTestGateway(t)
 	g.checkpointPath = filepath.Join(t.TempDir(), "gateway.json")
 	ctx := context.Background()
@@ -108,20 +108,24 @@ func TestRootAssociationDoesNotMoveOtherThreadsOrPendingQuestions(t *testing.T) 
 	}
 	pending := g.messages["pending"]
 	post("original", "COTHER/222.222")
-	if g.threadForMissionThread("original") != "COTHER/222.222" || g.threadForMissionThread("joined") != "COLD/111.111" {
-		t.Fatal("association moved another thread")
+	if g.conversationAliases["joined"] != "other" || g.conversationAliases["original"] != "other" {
+		t.Fatalf("aliases were not flattened: %v", g.conversationAliases)
+	}
+	if g.threadForMissionThread("original") != "COTHER/222.222" || g.threadForMissionThread("joined") != "COTHER/222.222" {
+		t.Fatal("joined threads did not follow the canonical destination")
 	}
 	if g.messages["pending"] != pending {
 		t.Fatal("moved existing question")
 	}
-	if _, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: "joined", Payload: replyToRoot("COTHER/222.222")}); err == nil {
+	g.rememberThread("third", "CTHIRD/333.333")
+	if _, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: "joined", Payload: replyToRoot("CTHIRD/333.333")}); err == nil {
 		t.Fatal("silently reassociated an already joined thread")
 	}
 	restored := newSlackGateway()
 	restored.checkpointPath = g.checkpointPath
 	restored.loadCheckpoint()
-	if restored.threadForMissionThread("original") != "COTHER/222.222" || restored.threadForMissionThread("joined") != "COLD/111.111" {
-		t.Fatal("restart changed independent associations")
+	if restored.threadForMissionThread("original") != "COTHER/222.222" || restored.threadForMissionThread("joined") != "COTHER/222.222" {
+		t.Fatal("restart lost canonical associations")
 	}
 }
 
@@ -277,75 +281,81 @@ func TestAssociationWhileSameThreadPosts(t *testing.T) {
 }
 
 func TestConversationLockGatesAssociationThroughPostCompletion(t *testing.T) {
-	entered, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		if r.URL.Path == "/chat.postMessage" && r.Form.Get("channel") == "CSTART" {
-			close(entered)
-			<-release
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": r.Form.Get("channel"), "ts": "789.123"})
-	}))
-	defer func() { releaseOnce.Do(func() { close(release) }); api.Close() }()
-	g := newSlackGateway()
-	g.client = slack.New("xoxb-test", slack.OptionAPIURL(api.URL+"/"))
-	g.rememberThread("resumed", "CSTART/111.111")
-	g.rememberThread("owner", "CROOT/222.222")
-	g.rememberThread("unrelated", "COTHER/333.333")
-	post := func(thread, payload string) <-chan error {
-		done := make(chan error, 1)
-		go func() {
-			_, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: thread, Payload: payload})
-			done <- err
-		}()
-		return done
-	}
-	first := post("resumed", `{"text":"In flight"}`)
-	select {
-	case <-entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("first post did not reach Slack")
-	}
-	g.mu.Lock()
-	current := g.conversations[g.conversationKeyLocked("resumed")]
-	g.mu.Unlock()
-	if current.mu.TryLock() {
-		current.mu.Unlock()
-		t.Fatal("conversation lock released before Slack completed")
-	}
-	second := post("resumed", replyToRoot("CROOT/222.222"))
-	unrelated := post("unrelated", `{"text":"Independent"}`)
-	select {
-	case err := <-unrelated:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("unrelated thread blocked")
-	}
-	select {
-	case err := <-second:
-		t.Fatalf("association escaped in-flight operation: %v", err)
-	default:
-	}
-	if g.threadForMissionThread("resumed") != "CSTART/111.111" {
-		t.Fatal("in-flight destination changed")
-	}
-	releaseOnce.Do(func() { close(release) })
-	for _, done := range []<-chan error{first, second} {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatal(err)
+	for _, postingThread := range []string{"resumed", "joined"} {
+		t.Run(postingThread, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				if r.URL.Path == "/chat.postMessage" && r.Form.Get("channel") == "CSTART" {
+					close(entered)
+					<-release
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": r.Form.Get("channel"), "ts": "789.123"})
+			}))
+			defer func() { releaseOnce.Do(func() { close(release) }); api.Close() }()
+			g := newSlackGateway()
+			g.client = slack.New("xoxb-test", slack.OptionAPIURL(api.URL+"/"))
+			g.rememberThread("resumed", "CSTART/111.111")
+			g.rememberThread("owner", "CROOT/222.222")
+			g.conversationAliases["joined"] = "resumed"
+			g.rememberThread("unrelated", "COTHER/333.333")
+			post := func(thread, payload string) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: thread, Payload: payload})
+					done <- err
+				}()
+				return done
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("conversation operation deadlocked")
-		}
-	}
-	if g.threadForMissionThread("resumed") != "CROOT/222.222" {
-		t.Fatal("association was not applied after the first post completed")
+			first := post(postingThread, `{"text":"In flight"}`)
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("first post did not reach Slack")
+			}
+			g.mu.Lock()
+			current := g.conversations[g.conversationKeyLocked("resumed")]
+			g.mu.Unlock()
+			if current.mu.TryLock() {
+				current.mu.Unlock()
+				t.Fatal("conversation lock released before Slack completed")
+			}
+			second := post("resumed", replyToRoot("CROOT/222.222"))
+			unrelated := post("unrelated", `{"text":"Independent"}`)
+			select {
+			case err := <-unrelated:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("unrelated thread blocked")
+			}
+			select {
+			case err := <-second:
+				t.Fatalf("association escaped in-flight operation: %v", err)
+			default:
+			}
+			if g.threadForMissionThread("resumed") != "CSTART/111.111" {
+				t.Fatal("in-flight destination changed")
+			}
+			releaseOnce.Do(func() { close(release) })
+			for _, done := range []<-chan error{first, second} {
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("conversation operation deadlocked")
+				}
+			}
+			if g.threadForMissionThread("resumed") != "CROOT/222.222" {
+				t.Fatal("association was not applied after the first post completed")
+			}
+
+		})
 	}
 }
 
@@ -371,13 +381,13 @@ func TestAttachToRootWhoseOriginalThreadNowUsesAnotherRoot(t *testing.T) {
 		if _, err := g.postMessage(ctx, gatewaysdk.PostMessageRequest{ThreadID: id, Payload: replyToRoot("COLD/111.111")}); err != nil {
 			t.Fatal(err)
 		}
-		if g.threadForMissionThread(id) != "COLD/111.111" {
-			t.Fatal("attachment followed the original thread instead of the requested root")
+		if g.threadForMissionThread(id) != "COTHER/222.222" {
+			t.Fatal("attachment did not resolve to the canonical thread")
 		}
 	}
 	for _, call := range calls()[before:] {
-		if call.method == "chat.postMessage" && (call.channel != "COLD" || call.threadTS != "111.111") {
-			t.Fatalf("posted under a root other than the requested one: %+v", call)
+		if call.method == "chat.postMessage" && (call.channel != "COTHER" || call.threadTS != "222.222") {
+			t.Fatalf("post did not use the canonical destination: %+v", call)
 		}
 	}
 }
@@ -433,5 +443,50 @@ func TestAttachedPostsWaitForDestinationConversation(t *testing.T) {
 		if call.channel != "CTARGET" || call.threadTS != "222.222" {
 			t.Fatalf("post escaped destination: %+v", call)
 		}
+	}
+}
+
+func TestCheckpointFlattensThreadChainsWithoutIntermediateRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.json")
+	data := `{"conversation_aliases":{"A":"B","B":"C","cycle1":"cycle2","cycle2":"cycle1"},"conversations":{"C":{"root":"CROOT/123.456"}}}`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := newSlackGateway()
+	g.checkpointPath = path
+	g.loadCheckpoint()
+	if len(g.conversationAliases) != 2 || g.conversationAliases["A"] != "C" || g.conversationAliases["B"] != "C" {
+		t.Fatalf("expected flattened A -> C, B -> C without cycles: %v", g.conversationAliases)
+	}
+	g.mu.Lock()
+	err := g.writeCheckpointLocked()
+	g.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := g.readCheckpoint()
+	if saved.Aliases["A"] != "C" || saved.Aliases["B"] != "C" {
+		t.Fatalf("saved unflattened aliases: %v", saved.Aliases)
+	}
+}
+
+func TestFlatteningPersistenceFailureRestoresAllThreadAssociations(t *testing.T) {
+	g, calls := editTestGateway(t)
+	g.rememberThread("B", "CB/111.111")
+	g.rememberThread("C", "CC/222.222")
+	if _, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: "A", Payload: replyToRoot("CB/111.111")}); err != nil {
+		t.Fatal(err)
+	}
+	before := len(calls())
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g.checkpointPath = filepath.Join(path, "gateway.json")
+	if _, err := g.postMessage(context.Background(), gatewaysdk.PostMessageRequest{ThreadID: "B", Payload: replyToRoot("CC/222.222")}); err == nil {
+		t.Fatal("accepted attachment despite persistence failure")
+	}
+	if g.conversationAliases["A"] != "B" || g.conversationAliases["B"] != "" || len(calls()) != before {
+		t.Fatalf("failed attachment changed routing or posted: %v", g.conversationAliases)
 	}
 }

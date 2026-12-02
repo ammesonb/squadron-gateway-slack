@@ -34,9 +34,9 @@ root ID in `builtins.gateway.post`:
 {"root_message_id": "C012345/1793100000.000001", "text": "Ready for review."}
 ```
 
-The gateway persists a mapping from the new Squadron thread ID to the original thread
-ID that owns the conversation record. This lets subsequent messages and human asks
-reuse its Slack root.
+The gateway persists each Squadron thread association directly to its final destination:
+A -> B -> C becomes A -> C and B -> C. Messages and human asks from both threads
+then use C's Slack root.
 
 - The root must exist in the gateway checkpoint; reply IDs cannot be used.
 - One Squadron thread can attach to one Slack root. Replacing that attachment is not supported.
