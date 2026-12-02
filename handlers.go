@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"strconv"
 	"strings"
 
 	"github.com/slack-go/slack"
@@ -86,10 +87,18 @@ func (g *slackGateway) onInteraction(ctx context.Context, cb slack.InteractionCa
 	}
 	if action.ActionID == restartRunAction {
 		form := readStartForm(cb.View.PrivateMetadata)
-		go g.loadRestartView(ctx, cb.User.ID, form.RestartToken, action.SelectedOption.Value, cb.View.ID, cb.View.Hash)
+		go g.loadRestartView(ctx, cb.User.ID, form.RestartToken, action.SelectedOption.Value, cb.View.ID, cb.View.Hash, form.RestartPage)
 		return
 	}
 
+	if action.ActionID == restartEarlierAction || action.ActionID == restartLaterAction {
+		form := readStartForm(cb.View.PrivateMetadata)
+		page, err := strconv.Atoi(action.Value)
+		if err == nil {
+			go g.loadRestartView(ctx, cb.User.ID, form.RestartToken, "", cb.View.ID, cb.View.Hash, page)
+		}
+		return
+	}
 	if action.ActionID == startMissionAction {
 		g.onMissionPicked(ctx, cb, action.SelectedOption.Value)
 		return

@@ -30,6 +30,7 @@ type startForm struct {
 	Mission      string `json:"mission,omitempty"`
 	RestartToken string `json:"restart_token,omitempty"`
 	SelectedRun  string `json:"selected_run,omitempty"`
+	RestartPage  int    `json:"restart_page,omitempty"`
 	// Channel is where /squadron was run, so the request stays there. A DM
 	// keeps it private to the requester.
 	Channel string `json:"channel,omitempty"`

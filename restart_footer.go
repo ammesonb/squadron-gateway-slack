@@ -41,7 +41,7 @@ func (g *slackGateway) refreshRestartControls(ctx context.Context) {
 	g.mu.Lock()
 	var threads []string
 	for thread, c := range g.conversations {
-		if c.Root != "" && len(c.Missions) > 0 {
+		if c.Root != "" {
 			threads = append(threads, thread)
 		}
 	}

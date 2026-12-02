@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	restartAction    = "sq-restart"
-	restartCallback  = "sq-restart-submit"
-	restartRunAction = "sq-restart-run"
-	restartRunBlock  = "sq-restart-run-block"
+	restartAction        = "sq-restart"
+	restartCallback      = "sq-restart-submit"
+	restartRunAction     = "sq-restart-run"
+	restartRunBlock      = "sq-restart-run-block"
+	restartEarlierAction = "sq-restart-earlier"
+	restartLaterAction   = "sq-restart-later"
 )
 
 // A restart form is single-use and bound to its opener. Keep run inputs on the
@@ -26,7 +28,6 @@ type restartSession struct {
 	ThreadID  string
 	Root      string
 	UserID    string
-	Runs      []missionEntry
 	Expires   time.Time
 	Submitted bool
 }
@@ -40,19 +41,63 @@ type runDetails struct {
 	StartedAt   time.Time      `json:"startedAt"`
 }
 
-func (s *squadronMCP) runDetails(ctx context.Context, id string) (runDetails, error) {
-	var run runDetails
-	text, err := s.callTool(ctx, "get_run_details", map[string]any{"run_id": id})
+// threadRuns reads every history page because list_runs has no thread filter.
+// The gateway's observed mission list cannot reveal runs that never posted here.
+func (s *squadronMCP) threadRuns(ctx context.Context, threadID string) ([]runDetails, error) {
+	const pageSize = 100
+	var runs []runDetails
+	seen := make(map[string]bool)
+	for offset := 0; ; offset += pageSize {
+		text, err := s.callTool(ctx, "list_runs", map[string]any{"limit": pageSize, "offset": offset})
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Runs  []runDetails `json:"runs"`
+			Total int          `json:"total"`
+		}
+		if err := json.Unmarshal([]byte(text), &page); err != nil {
+			return nil, fmt.Errorf("list_runs result: %w", err)
+		}
+		for _, run := range page.Runs {
+			if run.ThreadID != threadID || seen[run.ID] {
+				continue
+			}
+			if run.ID == "" || run.MissionName == "" {
+				return nil, fmt.Errorf("incomplete run history for thread %s", threadID)
+			}
+			seen[run.ID] = true
+			runs = append(runs, run)
+		}
+		if offset+pageSize >= page.Total {
+			break
+		}
+		if len(page.Runs) == 0 {
+			return nil, fmt.Errorf("incomplete run history; reopen Restart mission")
+		}
+	}
+	return runs, nil
+}
+
+// restartableRuns checks the entire mission thread, including runs started
+// elsewhere, both when opening the picker and immediately before a restart.
+func (g *slackGateway) restartableRuns(ctx context.Context, threadID string) ([]runDetails, error) {
+	runs, err := g.mcp.threadRuns(ctx, threadID)
 	if err != nil {
-		return run, err
+		return nil, err
 	}
-	if err := json.Unmarshal([]byte(text), &run); err != nil {
-		return run, fmt.Errorf("get_run_details result: %w", err)
+	for _, run := range runs {
+		if !run.ended() {
+			return nil, fmt.Errorf("%s (%s) is still %s. No restart was started; wait for it to end or stop it first.", run.MissionName, run.ID, run.Status)
+		}
 	}
-	if run.ID != id || run.ThreadID == "" || run.MissionName == "" {
-		return run, fmt.Errorf("incomplete run details for %s", id)
-	}
-	return run, nil
+	sort.Slice(runs, func(i, j int) bool {
+		if runs[i].StartedAt.Equal(runs[j].StartedAt) {
+			return runs[i].ID < runs[j].ID
+		}
+		return runs[i].StartedAt.Before(runs[j].StartedAt)
+	})
+	return runs, nil
 }
 
 // Only terminal runs can be restarted. Unknown statuses fail closed so a new
@@ -72,12 +117,12 @@ func (g *slackGateway) onRestartClicked(ctx context.Context, cb slack.Interactio
 	root := slackThreadRef(cb.Channel.ID, cb.Message.Timestamp)
 	g.mu.Lock()
 	c := g.conversations[threadID]
-	if c == nil || c.Root != root || len(c.Missions) == 0 {
+	if c == nil || c.Root != root {
 		g.mu.Unlock()
-		g.ephemeral(ctx, cb.Channel.ID, cb.User.ID, "This conversation has no saved runs to restart.")
+		g.ephemeral(ctx, cb.Channel.ID, cb.User.ID, "This Slack conversation is no longer in the gateway checkpoint.")
 		return
 	}
-	session := restartSession{ThreadID: threadID, Root: root, UserID: cb.User.ID, Runs: append([]missionEntry(nil), c.Missions...), Expires: time.Now().Add(30 * time.Minute)}
+	session := restartSession{ThreadID: threadID, Root: root, UserID: cb.User.ID, Expires: time.Now().Add(30 * time.Minute)}
 	token := uuid.NewString()
 	for id, saved := range g.restartSessions {
 		if time.Now().After(saved.Expires) {
@@ -92,7 +137,7 @@ func (g *slackGateway) onRestartClicked(ctx context.Context, cb slack.Interactio
 		log.Printf("open restart modal: %v", err)
 		return
 	}
-	go g.loadRestartView(ctx, cb.User.ID, token, "", view.View.ID, view.View.Hash)
+	go g.loadRestartView(ctx, cb.User.ID, token, "", view.View.ID, view.View.Hash, 0)
 }
 
 func (g *slackGateway) restartSession(token, user string) (restartSession, error) {
@@ -108,11 +153,11 @@ func (g *slackGateway) restartSession(token, user string) (restartSession, error
 	return session, nil
 }
 
-func (g *slackGateway) loadRestartView(ctx context.Context, user, token, selected, viewID, hash string) {
+func (g *slackGateway) loadRestartView(ctx context.Context, user, token, selected, viewID, hash string, page int) {
 	session, err := g.restartSession(token, user)
 	var view slack.ModalViewRequest
 	if err == nil {
-		view, err = g.restartModal(ctx, token, session, selected)
+		view, err = g.restartModal(ctx, token, session, selected, page)
 	}
 	if err != nil {
 		view = restartLoadingView(err.Error())
@@ -122,29 +167,29 @@ func (g *slackGateway) loadRestartView(ctx context.Context, user, token, selecte
 	}
 }
 
-func (g *slackGateway) restartModal(ctx context.Context, token string, session restartSession, selected string) (slack.ModalViewRequest, error) {
-	runs := make([]runDetails, 0, len(session.Runs))
-	for _, entry := range session.Runs {
-		run, err := g.mcp.runDetails(ctx, entry.ID)
-		if err != nil {
-			return slack.ModalViewRequest{}, err
-		}
-		if run.ThreadID != session.ThreadID {
-			return slack.ModalViewRequest{}, fmt.Errorf("Run %s no longer matches this conversation.", entry.ID)
-		}
-		if !run.ended() {
-			return slack.ModalViewRequest{}, fmt.Errorf("%s (%s) is still %s. Wait for it to end or stop it before restarting.", run.MissionName, run.ID, run.Status)
-		}
-		runs = append(runs, run)
+func (g *slackGateway) restartModal(ctx context.Context, token string, session restartSession, selected string, page int) (slack.ModalViewRequest, error) {
+	runs, err := g.restartableRuns(ctx, session.ThreadID)
+	if err != nil {
+		return slack.ModalViewRequest{}, err
 	}
-	sort.SliceStable(runs, func(i, j int) bool { return runs[i].StartedAt.After(runs[j].StartedAt) })
 	if len(runs) == 0 {
 		return slack.ModalViewRequest{}, fmt.Errorf("No saved runs are available.")
 	}
-	// Slack static selects support at most 100 choices; show the latest runs.
-	if len(runs) > 100 {
-		runs = runs[:100]
+	const pageSize = 100
+	if page < 0 {
+		page = 0
 	}
+	lastPage := (len(runs) - 1) / pageSize
+	if page > lastPage {
+		page = lastPage
+	}
+	start := page * pageSize
+	end := start + pageSize
+	if end > len(runs) {
+		end = len(runs)
+	}
+	total := len(runs)
+	runs = runs[start:end]
 	if selected == "" {
 		selected = runs[0].ID
 	}
@@ -172,13 +217,23 @@ func (g *slackGateway) restartModal(ctx context.Context, token string, session r
 		}
 	}
 	channel, _ := splitSlackThreadRef(session.Root)
-	form := startForm{Mission: chosen.MissionName, RestartToken: token, SelectedRun: selected, Channel: channel}
+	form := startForm{Mission: chosen.MissionName, RestartToken: token, SelectedRun: selected, Channel: channel, RestartPage: page}
 	view := startModal(nil, form, inputs)
 	view.CallbackID = restartCallback
 	view.Title = slack.NewTextBlockObject(slack.PlainTextType, "Restart mission", false, false)
 	selectRun := slack.NewOptionsSelectBlockElement(slack.OptTypeStatic, slack.NewTextBlockObject(slack.PlainTextType, "Select a previous run", false, false), restartRunAction, options...)
 	selectRun.InitialOption = initial
 	view.Blocks.BlockSet[0] = slack.NewActionBlock(restartRunBlock, selectRun)
+	if total > pageSize {
+		var navigation []slack.BlockElement
+		if page > 0 {
+			navigation = append(navigation, slack.NewButtonBlockElement(restartEarlierAction, fmt.Sprint(page-1), slack.NewTextBlockObject(slack.PlainTextType, "Earlier runs", false, false)))
+		}
+		if end < total {
+			navigation = append(navigation, slack.NewButtonBlockElement(restartLaterAction, fmt.Sprint(page+1), slack.NewTextBlockObject(slack.PlainTextType, "Later runs", false, false)))
+		}
+		view.Blocks.BlockSet = append(view.Blocks.BlockSet, slack.NewActionBlock("sq-restart-pages", navigation...))
+	}
 	intro := slack.NewSectionBlock(slack.NewTextBlockObject(slack.PlainTextType, "Starts a new run in this thread using the selected inputs. Choose a previous run and edit its inputs below.", false, false), nil, nil)
 	view.Blocks.BlockSet = append([]slack.Block{intro}, view.Blocks.BlockSet...)
 	// New block IDs keep values from the previously selected run from sticking
@@ -216,15 +271,6 @@ func (g *slackGateway) restartFromSubmission(ctx context.Context, cb slack.Inter
 	if err != nil {
 		return err
 	}
-	allowed := false
-	for _, run := range session.Runs {
-		if run.ID == form.SelectedRun {
-			allowed = true
-		}
-	}
-	if !allowed {
-		return fmt.Errorf("Select a run from this conversation.")
-	}
 	// Serialize retries with normal messages and with other restart forms for
 	// this thread. A second form will see the newly recorded run as active.
 	unlock := g.lockConversation(session.ThreadID)
@@ -246,22 +292,16 @@ func (g *slackGateway) restartFromSubmission(ctx context.Context, cb slack.Inter
 		g.mu.Unlock()
 		return fmt.Errorf("The saved Slack conversation is no longer available.")
 	}
-	entries := append([]missionEntry(nil), c.Missions...)
 	g.mu.Unlock()
+	runs, err := g.restartableRuns(ctx, session.ThreadID)
+	if err != nil {
+		return err
+	}
 	var selected runDetails
-	for _, entry := range entries {
-		run, err := g.mcp.runDetails(ctx, entry.ID)
-		if err != nil {
-			return err
-		}
-		if run.ThreadID != session.ThreadID {
-			return fmt.Errorf("Run %s does not belong to this conversation.", entry.ID)
-		}
-		if !run.ended() {
-			return fmt.Errorf("%s (%s) is still %s. No restart was started.", run.MissionName, run.ID, run.Status)
-		}
+	for _, run := range runs {
 		if run.ID == form.SelectedRun {
 			selected = run
+			break
 		}
 	}
 	if selected.ID == "" {

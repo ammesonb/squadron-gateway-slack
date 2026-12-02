@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -33,15 +34,30 @@ func restartTestGateway(t *testing.T) (*slackGateway, *restartMock, func() []rec
 		"latest": {ID: "latest", ThreadID: "case", MissionName: "finalize", Status: "failed", StartedAt: time.Unix(2, 0), Inputs: map[string]any{"issue": "DEV-1", "states": "[\"CA\"]", "secret": "private-value"}},
 	}}
 	svc := server.NewMCPServer("restart-test", "1", server.WithToolCapabilities(true))
-	svc.AddTool(mcp.NewTool("get_run_details"), func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	svc.AddTool(mcp.NewTool("list_runs"), func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		state.mu.Lock()
 		defer state.mu.Unlock()
-		id, _ := req.GetArguments()["run_id"].(string)
-		run, ok := state.runs[id]
-		if !ok {
-			return mcp.NewToolResultError("missing run"), nil
+		var runs []runDetails
+		for _, run := range state.runs {
+			runs = append(runs, run)
 		}
-		data, _ := json.Marshal(run)
+		sort.Slice(runs, func(i, j int) bool {
+			if runs[i].StartedAt.Equal(runs[j].StartedAt) {
+				return runs[i].ID < runs[j].ID
+			}
+			return runs[i].StartedAt.After(runs[j].StartedAt)
+		})
+		limit := int(req.GetArguments()["limit"].(float64))
+		offset := int(req.GetArguments()["offset"].(float64))
+		total := len(runs)
+		if offset > total {
+			offset = total
+		}
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		data, _ := json.Marshal(map[string]any{"runs": runs[offset:end], "total": total})
 		return mcp.NewToolResultText(string(data)), nil
 	})
 	svc.AddTool(mcp.NewTool("get_mission_config"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -75,7 +91,7 @@ func restartTestGateway(t *testing.T) (*slackGateway, *restartMock, func() []rec
 func addRestartForm(g *slackGateway, token string) restartSession {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	session := restartSession{ThreadID: "case", Root: "CTEST/111.111", UserID: "U1", Runs: append([]missionEntry(nil), g.conversations["case"].Missions...), Expires: time.Now().Add(time.Hour)}
+	session := restartSession{ThreadID: "case", Root: "CTEST/111.111", UserID: "U1", Expires: time.Now().Add(time.Hour)}
 	g.restartSessions[token] = session
 	return session
 }
@@ -90,11 +106,11 @@ func restartSubmission(token, run string) slack.InteractionCallback {
 	}}}}
 }
 
-func TestRestartModalDefaultsLatestAndAllowsEarlierRun(t *testing.T) {
+func TestRestartModalDefaultsEarliestAndAllowsLaterRun(t *testing.T) {
 	g, _, _ := restartTestGateway(t)
 	session := addRestartForm(g, "token")
-	for _, test := range []struct{ selected, want, states string }{{"", "latest", `["CA"]`}, {"old", "old", `["WA"]`}} {
-		view, err := g.restartModal(context.Background(), "token", session, test.selected)
+	for _, test := range []struct{ selected, want, states string }{{"", "old", `["WA"]`}, {"latest", "latest", `["CA"]`}} {
+		view, err := g.restartModal(context.Background(), "token", session, test.selected, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -191,7 +207,7 @@ func TestRestartRejectsActiveRunsAndConcurrentForms(t *testing.T) {
 		t.Fatalf("duplicate active run: successes=%d starts=%d", successes, count)
 	}
 	session := addRestartForm(g, "three")
-	if _, err := g.restartModal(context.Background(), "three", session, ""); err == nil {
+	if _, err := g.restartModal(context.Background(), "three", session, "", 0); err == nil {
 		t.Fatal("active run not flagged")
 	}
 }
@@ -291,14 +307,14 @@ func TestRestartButtonOpensAndRedrawsModalThroughHandlers(t *testing.T) {
 		t.Fatal("loading view can submit")
 	}
 	ready := waitView()
-	if ready.Submit == nil || readStartForm(ready.PrivateMetadata).SelectedRun != "latest" {
-		t.Fatal("ready view did not select latest")
+	if ready.Submit == nil || readStartForm(ready.PrivateMetadata).SelectedRun != "old" {
+		t.Fatal("ready view did not select earliest")
 	}
 	cb.View = slack.View{ID: "V1", Hash: "h1", PrivateMetadata: ready.PrivateMetadata}
-	cb.ActionCallback.BlockActions = []*slack.BlockAction{{ActionID: restartRunAction, SelectedOption: slack.OptionBlockObject{Value: "old"}}}
+	cb.ActionCallback.BlockActions = []*slack.BlockAction{{ActionID: restartRunAction, SelectedOption: slack.OptionBlockObject{Value: "latest"}}}
 	g.onInteraction(context.Background(), cb)
 	earlier := waitView()
-	if readStartForm(earlier.PrivateMetadata).SelectedRun != "old" {
+	if readStartForm(earlier.PrivateMetadata).SelectedRun != "latest" {
 		t.Fatal("picker did not redraw selected run")
 	}
 }
@@ -345,5 +361,77 @@ func TestEveryRootCreationPathIncludesRestartControl(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRestartChecksUnobservedRunsAcrossHistoryPages(t *testing.T) {
+	g, state, calls := restartTestGateway(t)
+	session := addRestartForm(g, "token")
+	state.mu.Lock()
+	for i := 0; i < 105; i++ {
+		id := fmt.Sprintf("unrelated-%03d", i)
+		state.runs[id] = runDetails{ID: id, ThreadID: "another-case", MissionName: "other", Status: "running", StartedAt: time.Unix(int64(1000+i), 0)}
+	}
+	state.mu.Unlock()
+	// Active runs in another thread do not prevent opening this restart form.
+	if _, err := g.restartModal(context.Background(), "token", session, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	state.mu.Lock()
+	state.runs["unseen-active"] = runDetails{ID: "unseen-active", ThreadID: "case", MissionName: "fix", Status: "running", StartedAt: time.Unix(3, 0)}
+	state.mu.Unlock()
+	if _, err := g.restartModal(context.Background(), "token", session, "", 0); err == nil || !strings.Contains(err.Error(), "unseen-active") {
+		t.Fatalf("missed active run beyond the first history page: %v", err)
+	}
+	// The form was valid before the external start; submission must check again.
+	if err := g.restartFromSubmission(context.Background(), restartSubmission("token", "old")); err == nil || !strings.Contains(err.Error(), "unseen-active") {
+		t.Fatalf("stale form started another run: %v", err)
+	}
+	if len(state.requests) != 0 || len(calls()) != 0 {
+		t.Fatal("blocked restart started or posted")
+	}
+}
+
+func TestRestartPickerIncludesUnobservedRunsAndPagesEntireThread(t *testing.T) {
+	g, state, _ := restartTestGateway(t)
+	session := addRestartForm(g, "token")
+	state.mu.Lock()
+	for i := 0; i < 105; i++ {
+		id := fmt.Sprintf("followup-%03d", i)
+		state.runs[id] = runDetails{ID: id, ThreadID: "case", MissionName: "fix", Status: "completed", StartedAt: time.Unix(int64(10+i), 0), Inputs: map[string]any{"issue": "DEV-1"}}
+	}
+	state.mu.Unlock()
+	first, err := g.restartModal(context.Background(), "token", session, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readStartForm(first.PrivateMetadata).SelectedRun != "old" {
+		t.Fatal("earliest run not default")
+	}
+	last, err := g.restartModal(context.Background(), "token", session, "followup-104", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := readStartForm(last.PrivateMetadata)
+	if form.RestartPage != 1 || form.SelectedRun != "followup-104" {
+		t.Fatal("later page selection lost")
+	}
+	for _, view := range []slack.ModalViewRequest{first, last} {
+		count := 0
+		for _, block := range view.Blocks.BlockSet {
+			if actions, ok := block.(*slack.ActionBlock); ok && actions.BlockID == restartRunBlock {
+				count = len(actions.Elements.ElementSet[0].(*slack.SelectBlockElement).Options)
+			}
+		}
+		if count == 0 || count > 100 {
+			t.Fatalf("invalid Slack option count: %d", count)
+		}
+	}
+	// This run has never appeared in gateway metadata, but belongs to the thread.
+	if err := g.restartFromSubmission(context.Background(), restartSubmission("token", "followup-104")); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.requests) != 1 || state.requests[0]["thread_id"] != "case" {
+		t.Fatal("selected run did not restart in the existing thread")
 	}
 }
