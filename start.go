@@ -186,7 +186,12 @@ func (g *slackGateway) onStartSubmitted(ctx context.Context, req *socketmode.Req
 	}
 	dm := strings.HasPrefix(channel, "D")
 	missionThreadID := uuid.NewString()
-	unlock := g.lockConversation(missionThreadID)
+	unlock, err := g.lockConversation(missionThreadID, "")
+	if err != nil {
+		g.ack(req)
+		g.ephemeral(ctx, channel, cb.User.ID, err.Error())
+		return
+	}
 	defer unlock()
 	started, err := g.mcp.startMission(ctx, form.Mission, inputs, missionThreadID)
 	if err != nil {

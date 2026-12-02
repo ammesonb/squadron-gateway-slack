@@ -13,22 +13,15 @@ func (g *slackGateway) conversationKeyLocked(threadID string) string {
 	return threadID
 }
 
-// associateRoot persists the destination used for this thread's subsequent messages.
-// It acquires its own locks; callers must not hold g.mu or a conversation lock.
-func (g *slackGateway) associateRoot(threadID, root string) error {
-	if threadID == "" {
-		return fmt.Errorf("root_message_id requires a Squadron thread ID")
-	}
+// associateRootLocked records the optional destination as part of opening a
+// conversation operation. The operation gate and g.mu are already held.
+func (g *slackGateway) associateRootLocked(threadID, root string) error {
 	channel, ts := splitSlackThreadRef(root)
 	if channel == "" || ts == "" || strings.Contains(ts, "/") {
 		return fmt.Errorf("root_message_id must be <channel>/<ts>")
 	}
-	unlock := g.lockConversation(threadID)
-	defer unlock()
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	current := g.conversations[g.conversationKeyLocked(threadID)]
-	if current.Root == root {
+	if current != nil && current.Root == root {
 		return nil
 	}
 	if g.conversationAliases[threadID] != "" {

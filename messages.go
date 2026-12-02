@@ -31,7 +31,10 @@ func (g *slackGateway) questionChannel(toolCallID string) string {
 // postQuestion posts a fresh request to Slack. Idempotent on
 // tool_call_id so catch-up replays don't double-post.
 func (g *slackGateway) postQuestion(ctx context.Context, rec gatewaysdk.HumanInputRecord) error {
-	unlock := g.lockConversation(rec.ThreadID)
+	unlock, err := g.lockConversation(rec.ThreadID, "")
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	g.mu.Lock()
 	if _, exists := g.messages[rec.ToolCallID]; exists {
@@ -86,7 +89,10 @@ func (g *slackGateway) postQuestion(ctx context.Context, rec gatewaysdk.HumanInp
 // postNotification replies in the mission thread's Slack conversation.
 // The first notification creates its root in the override or default channel.
 func (g *slackGateway) postNotification(ctx context.Context, rec gatewaysdk.NotificationRecord) error {
-	unlock := g.lockConversation(rec.ThreadID)
+	unlock, err := g.lockConversation(rec.ThreadID, "")
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	g.mu.Lock()
 	client := g.client
@@ -184,12 +190,10 @@ func (g *slackGateway) postMessage(ctx context.Context, req gatewaysdk.PostMessa
 	if err := json.Unmarshal([]byte(req.Payload), &p); err != nil {
 		return "", fmt.Errorf("parse message payload: %w", err)
 	}
-	if p.RootMessageID != "" {
-		if err := g.associateRoot(req.ThreadID, p.RootMessageID); err != nil {
-			return "", err
-		}
+	unlock, err := g.lockConversation(req.ThreadID, p.RootMessageID)
+	if err != nil {
+		return "", err
 	}
-	unlock := g.lockConversation(req.ThreadID)
 	defer unlock()
 	g.mu.Lock()
 	client := g.client
@@ -253,7 +257,10 @@ func (g *slackGateway) postMessage(ctx context.Context, req gatewaysdk.PostMessa
 // editMessage replaces content at the supplied message ID.
 // Channel and root overrides are rejected because an edit preserves the destination.
 func (g *slackGateway) editMessage(ctx context.Context, req gatewaysdk.EditMessageRequest) error {
-	unlock := g.lockConversation(req.ThreadID)
+	unlock, err := g.lockConversation(req.ThreadID, "")
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	var p slackPostPayload
 	if err := json.Unmarshal([]byte(req.Payload), &p); err != nil {

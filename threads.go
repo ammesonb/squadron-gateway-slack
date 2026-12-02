@@ -95,37 +95,38 @@ func (g *slackGateway) refreshRoot(ctx context.Context, threadID string) error {
 	return nil
 }
 
-// lockConversation serializes operations on the selected conversation. An
-// association can change while a caller waits, so lock the current destination
-// and retry if that destination changed before the lock was acquired.
-func (g *slackGateway) lockConversation(missionThreadID string) func() {
-	if missionThreadID == "" {
-		return func() {}
-	}
-	for {
-		g.mu.Lock()
-		key := g.conversationKeyLocked(missionThreadID)
-		c := g.conversations[key]
-		if c == nil {
-			c = &conversation{}
-			g.conversations[key] = c
+// lockConversation gates destination selection and use together. The per-thread
+// gate prevents reassociation during an operation; the conversation lock also
+// serializes other threads sharing the same Slack root.
+func (g *slackGateway) lockConversation(threadID, rootID string) (func(), error) {
+	if threadID == "" {
+		if rootID != "" {
+			return nil, fmt.Errorf("root_message_id requires a Squadron thread ID")
 		}
-		// Release the map lock before waiting: the operation holding c.mu
-		// needs g.mu to save its result. Holding both here would deadlock.
-		g.mu.Unlock()
-		c.mu.Lock()
-		// Reacquire the map lock only to check the association. For example,
-		// associateRoot may have redirected this thread while we waited on
-		// its old conversation. Do not post under that stale destination.
-		g.mu.Lock()
-		unchanged := key == g.conversationKeyLocked(missionThreadID)
-		g.mu.Unlock()
-		if unchanged {
-			return c.mu.Unlock
-		}
-		// Only a changed destination retries; stable associations return above.
-		c.mu.Unlock()
+		return func() {}, nil
 	}
+	gate, _ := g.conversationOperations.LoadOrStore(threadID, &sync.Mutex{})
+	operation := gate.(*sync.Mutex)
+	operation.Lock()
+	g.mu.Lock()
+	if rootID != "" {
+		if err := g.associateRootLocked(threadID, rootID); err != nil {
+			g.mu.Unlock()
+			operation.Unlock()
+			return nil, err
+		}
+	}
+	key := g.conversationKeyLocked(threadID)
+	c := g.conversations[key]
+	if c == nil {
+		c = &conversation{}
+		g.conversations[key] = c
+	}
+	// Map access is complete before waiting for Slack I/O on this conversation.
+	// The operation gate keeps this thread's selected destination stable.
+	g.mu.Unlock()
+	c.mu.Lock()
+	return func() { c.mu.Unlock(); operation.Unlock() }, nil
 }
 
 func (g *slackGateway) threadForMissionThread(missionThreadID string) string {
