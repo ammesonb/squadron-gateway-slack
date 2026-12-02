@@ -37,8 +37,6 @@ ID in its first post:
 The gateway associates the current Squadron thread with the saved conversation, then
 posts the reply and returns its message ID. Subsequent posts, human asks, and notifications
 use that conversation, including after a gateway restart.
-`root_message_id` is optional because only `text` is listed in the schema's `required` array.
-When supplied, its pattern checks the channel/timestamp shape rather than a fixed ID length.
 Each call still posts a message; repeating the ID preserves the association but does not
 deduplicate replies. Omit the field to retain the existing routing behavior.
 
